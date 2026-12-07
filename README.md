@@ -12,9 +12,11 @@
 
 ---
 
-当前正式版：**0.15.53 / 85** · [下载 APK](https://github.com/yudigaga/TaplusBridge/releases/latest) · [更新说明](docs/release-notes-0.15.53-release.md)
+当前正式版 **0.15.71 / 103** · [下载 APK](https://github.com/yudigaga/TaplusBridge/releases/latest) · [更新说明](docs/release-notes-0.15.71-release.md)
 
-0.15.53 在收到同一次手势的有效抬手后，才尝试关闭符合条件的来源菜单。系统确认来源应用正在录音时，会保护宿主首次识别呈现和长按拖动交接。覆盖范围见[更新说明](docs/release-notes-0.15.53-release.md)。
+> **旧签名升级须知。** 从 0.15.53 或更早的公开旧签名版本升级前，请导出手动规则并记录其他设置。卸载旧版后安装新版，再启用模块并核对 LSPosed 作用域。详细步骤见[更新说明](docs/release-notes-0.15.71-release.md)。
+
+识别结果卡片默认单击普通打开、长按打开系统小窗，手势可以互换。在「识别 → 识别结果小窗」可按像素调节宽、高、左、上。蓝框显示开窗请求，系统可能调整实际窗口。
 
 基于 libxposed API 102 的传送门增强模块。把识别到的链接交给规则指定的应用，提供长按识别、四方向拖动、翻译和 Google Lens 识图，支持通过 Root 或 Shizuku 解冻目标应用。
 
@@ -44,15 +46,16 @@
 
 - [使用指南](docs/usage.md)：设置保存、来源名单、三段计时、补点、浏览器、选字工具条、翻译与 Lens。
 - [文档索引](docs/README.md)：当前指南、本版技术记录及历史版本记录。
-- [0.15.53 构建与发布验证](docs/2026-11-19-release-0.15.53.md)：签名、R8、对齐和测试证据。
+- [0.15.71 更新说明](docs/release-notes-0.15.71-release.md) · [0.15.53 历史发布验证](docs/2026-11-19-release-0.15.53.md)
 
 隐藏桌面图标后，可从 **LSPosed → TaplusBridge → 模块设置**重新进入，在「概览 → 运行与授权」恢复图标。隐藏图标不关闭模块。
 
 ## 构建与验证
 
-需要 JDK 21、Android SDK 37 和 Gradle Wrapper。Release 签名使用本机 `keystore.properties`，配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`；密钥及签名属性不提交到仓库。
+需要 JDK 21、Android SDK 37 和 Gradle Wrapper。用 `TAPLUS_OFFICIAL_CONFIG` 指定本机签名配置文件，配置项为 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。只运行单测和 lint 时，此变量可以指向一个不存在的文件。密钥和配置文件保存在本地。
 
 ```powershell
+$env:TAPLUS_OFFICIAL_CONFIG = Join-Path $PWD 'keystore.properties'
 .\gradlew.bat :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 python -m unittest discover -s tools -p 'test_*.py'
 python -m unittest discover -s tools/tests -p 'test_*.py'

@@ -8,7 +8,9 @@ import android.net.Uri;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.ResultReceiver;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.ResultWindowSettings;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -144,6 +146,50 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertNull(provider.call(BridgeContract.PREPARE, null, web("https://b23.tv/abc123")).getString("token"));
     }
 
+    @Test public void resultWindowSettingsReturnOnlyTheSavedGesture() {
+        ShadowBinder.setCallingUid(hostUid);
+        Bundle initial = provider.call("result_window_settings", null, Bundle.EMPTY);
+        assertEquals(java.util.Set.of("settings"), initial.keySet());
+        assertEquals(ResultWindowSettings.defaults(), ResultWindowSettings.parse(initial.getString("settings")));
+
+        ResultWindowSettings saved = new ResultWindowSettings(true);
+        config.setResultWindowSettings(saved);
+        Bundle current = provider.call("result_window_settings", null, new Bundle());
+        assertEquals(java.util.Set.of("settings"), current.keySet());
+        assertEquals("{\"swapGestures\":true}", current.getString("settings"));
+    }
+
+    @Test public void resultWindowSettingsAcceptOnlyAnEmptyRequestAndRespectRecognitionSwitches() {
+        ShadowBinder.setCallingUid(hostUid);
+        Bundle forged = new Bundle();
+        forged.putString("settings", "{\"swapGestures\":true}");
+        assertTrue(provider.call("result_window_settings", null, forged).isEmpty());
+        assertTrue(provider.call("result_window_settings", "unexpected", Bundle.EMPTY).isEmpty());
+        assertTrue(provider.call("result_window_settings", null, null).isEmpty());
+        assertEquals(ResultWindowSettings.defaults(), config.getResultWindowSettings());
+
+        config.setRecognitionEnabled(false);
+        assertTrue(provider.call("result_window_settings", null, Bundle.EMPTY).isEmpty());
+        config.setRecognitionEnabled(true);
+        config.setEnabled(false);
+        assertTrue(provider.call("result_window_settings", null, Bundle.EMPTY).isEmpty());
+    }
+
+    @Test public void resultWindowSettingsRequireAHostInTheSameUserOnASupportedVersion() {
+        ShadowBinder.setCallingUid(Process.myUid());
+        assertTrue(provider.call("result_window_settings", null, Bundle.EMPTY).isEmpty());
+        int foreign = hostUid + 100_000;
+        ((org.robolectric.shadows.ShadowPackageManager) org.robolectric.shadow.api.Shadow.extract(context.getPackageManager())).setPackagesForUid(foreign, BridgeContract.HOST_PACKAGE);
+        ShadowBinder.setCallingUid(foreign);
+        assertTrue(provider.call("result_window_settings", null, Bundle.EMPTY).isEmpty());
+
+        ShadowBinder.setCallingUid(hostUid);
+        installHost(50016, "5.1.6");
+        Bundle unsupported = provider.call("result_window_settings", null, Bundle.EMPTY);
+        assertEquals("unsupported_host", unsupported.getString("reason"));
+        assertFalse(unsupported.containsKey("settings"));
+    }
+
     @Test public void lensConfigIsIndependentAndCanBeDisabledWithoutChangingLinkRouting() {
         ShadowBinder.setCallingUid(hostUid);
         assertTrue(provider.call("lens_config", null, null).getBoolean("enabled"));
@@ -231,6 +277,59 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         install(BILI, true, false);
         Bundle frozen = provider.call(BridgeContract.PREPARE, null, request);
         assertNull(frozen.getParcelable("direct")); assertNotNull(frozen.getString("token"));
+    }
+
+    @Test public void cardEndpointRejectsMismatchedHostUidClipboardBatchAndWrongCallbackType() {
+        Bundle request = web("https://b23.tv/abc123");
+        request.putParcelable("recognition_card_receiver", new ResultReceiver(null));
+        int other = hostUid + 2;
+        var pm = (org.robolectric.shadows.ShadowPackageManager) org.robolectric.shadow.api.Shadow.extract(context.getPackageManager());
+        pm.setPackagesForUid(other, BridgeContract.HOST_PACKAGE);
+        ShadowBinder.setCallingUid(other);
+        assertEquals("invalid_request", provider.call(BridgeContract.PREPARE, null, request).getString("reason"));
+        ShadowBinder.setCallingUid(hostUid);
+        request.putBoolean("clipboard", true);
+        assertEquals("recognition_disabled", provider.call(BridgeContract.PREPARE, null, request).getString("reason"));
+        String source = request.getString("source");
+        request.remove("source");
+        assertEquals("invalid_request", provider.call(BridgeContract.PREPARE, null, request).getString("reason"));
+        request.remove("clipboard");
+        request.putString("source", source);
+        request.putStringArrayList(io.github.yudigaga.taplusbridge.recognition.BatchLinks.LINKS_KEY,
+                new java.util.ArrayList<>(java.util.List.of("https://b23.tv/abc123")));
+        assertEquals("invalid_request", provider.call(BridgeContract.PREPARE, null, request).getString("reason"));
+        request.remove(io.github.yudigaga.taplusbridge.recognition.BatchLinks.LINKS_KEY);
+        request.putString("recognition_card_receiver", "wrong type");
+        assertEquals("invalid_request", provider.call(BridgeContract.PREPARE, null, request).getString("reason"));
+    }
+
+    @Test public void readyCardStillReturnsDirectAndIneligibleFrozenCardNeverIssuesTicket() {
+        ShadowBinder.setCallingUid(hostUid);
+        Bundle request = web("https://b23.tv/abc123");
+        request.putParcelable("recognition_card_receiver", new ResultReceiver(null));
+        ResolveInfo handler = actionHandler(BILI, "Reader");
+        var pm = (org.robolectric.shadows.ShadowPackageManager) org.robolectric.shadow.api.Shadow.extract(context.getPackageManager());
+        pm.addResolveInfoForIntent(LaunchPlanner.plan(context, request).target(), handler);
+        assertNotNull(provider.call(BridgeContract.PREPARE, null, request).getParcelable("direct"));
+        install(BILI, true, false);
+        Bundle response = provider.call(BridgeContract.PREPARE, null, request);
+        assertEquals("card_thaw_unavailable", response.getString("reason"));
+        assertFalse(response.containsKey("direct"));
+        assertFalse(response.containsKey("token"));
+    }
+
+    @Test public void managedSourceScopeDeniesThawWithUnknownSourceWhileDirectKeepsExistingRouting() {
+        ShadowBinder.setCallingUid(hostUid);
+        assertTrue(config.saveSourceScope(io.github.yudigaga.taplusbridge.config.SourceScopePolicy.Mode.BLACKLIST,
+                java.util.List.of(), java.util.List.of()));
+        Bundle request = web("https://b23.tv/abc123");
+        request.remove("source");
+        request.putParcelable("recognition_card_receiver", new ResultReceiver(null));
+        assertEquals("source_denied", provider.call(BridgeContract.PREPARE, null, request).getString("reason"));
+        ResolveInfo handler = actionHandler(BILI, "Reader");
+        var pm = (org.robolectric.shadows.ShadowPackageManager) org.robolectric.shadow.api.Shadow.extract(context.getPackageManager());
+        pm.addResolveInfoForIntent(LaunchPlanner.plan(context, request).target(), handler);
+        assertNotNull(provider.call(BridgeContract.PREPARE, null, request).getParcelable("direct"));
     }
 
     @Test public void actionTargetRequiresVerifiedHostAndExactPresentationOnlyInput() {

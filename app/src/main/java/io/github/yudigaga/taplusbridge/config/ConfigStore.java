@@ -66,6 +66,19 @@ public final class ConfigStore {
     }
     public boolean recognitionEnabled() { return readCommitted(() -> booleanValue("recognition", true)); }
     public void setRecognitionEnabled(boolean value) { save(editor -> editor.putBoolean("recognition", value), "识别增强设置保存失败，请重试"); }
+    public ResultWindowSettings getResultWindowSettings() {
+        return readCommitted(() -> {
+            try {
+                String raw = stringValue(ResultWindowSettings.KEY, null);
+                return raw == null ? ResultWindowSettings.defaults() : ResultWindowSettings.parse(raw);
+            } catch (IllegalArgumentException | ClassCastException malformed) {
+                return ResultWindowSettings.defaults();
+            }
+        });
+    }
+    public void setResultWindowSettings(ResultWindowSettings value) {
+        save(editor -> editor.putString(ResultWindowSettings.KEY, value.toJson()), "小窗设置保存失败，请重试");
+    }
     public boolean lensEnabled() { return readCommitted(() -> booleanValue("google_lens", true)); }
     public void setLensEnabled(boolean value) {
         save(editor -> editor.putBoolean("google_lens", value), "识图设置保存失败，请重试");

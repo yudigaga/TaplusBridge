@@ -23,6 +23,7 @@ import io.github.yudigaga.taplusbridge.capture.IntentObservation;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.config.DragSettings;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
+import io.github.yudigaga.taplusbridge.config.ResultWindowSettings;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
 import io.github.yudigaga.taplusbridge.routing.RouteRule;
@@ -331,6 +332,10 @@ public final class SettingsController implements AutoCloseable {
         RuntimePublisher.publishSavedSettings(context);
     }
     public DragSettings getDragSettings() { return config.getDragSettings(); }
+    public ResultWindowSettings getResultWindowSettings() { return config.getResultWindowSettings(); }
+    public void setResultWindowSettings(ResultWindowSettings settings) {
+        requireOpen(); config.setResultWindowSettings(settings);
+    }
     public void setDragSettings(DragSettings settings) { requireOpen(); config.setDragSettings(settings); }
     public void setDragSettings(DragSettings settings, boolean linkProbe) {
         requireOpen(); config.setDragSettings(settings, linkProbe);

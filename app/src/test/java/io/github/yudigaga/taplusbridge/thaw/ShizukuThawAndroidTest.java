@@ -23,6 +23,17 @@ public final class ShizukuThawAndroidTest {
     private static final String OTHER = "fedcba98-7654-3210-fedc-ba9876543210";
     private static BoundedCommandRunner.Outcome ok() { return new BoundedCommandRunner.Outcome(true, 0, "", ""); }
 
+    @Test public void reportsRecognitionCardEnableWithoutUnhidingAProfileApp() {
+        AtomicReference<String> command = new AtomicReference<>();
+        PrivilegedThawService service = new PrivilegedThawService((value, timeout) -> {
+            command.set(value); return ok();
+        }, () -> 10000);
+        assertEquals("invalid_request", service.enableRecognitionCard("com.example.reader", 10, ID).getString("failure"));
+        assertEquals("", service.enableRecognitionCard("com.example.reader", 0, ID).getString("failure"));
+        assertEquals("pm enable --user 0 com.example.reader", command.get());
+        assertEquals("unavailable", service.thaw("com.example.reader", 0, OTHER).getString("failure"));
+    }
+
     @Test public void permittedProfileProducesOnlyFixedEnableAndUnhideCommands() {
         AtomicReference<String> command = new AtomicReference<>();
         PrivilegedThawService service = new PrivilegedThawService((value, timeout) -> {
@@ -118,6 +129,9 @@ public final class ShizukuThawAndroidTest {
                 try { return reply.get(); }
                 catch (RemoteException dead) { throw dead; }
                 catch (Exception cancelled) { return PrivilegedThawService.response(false, -1, "cancelled"); }
+            }
+            @Override public Bundle enableRecognitionCard(String pkg, int user, String id) throws RemoteException {
+                return thaw(pkg, user, id);
             }
             @Override public void cancel(String id) { cancelled.incrementAndGet(); }
             @Override public void destroy() { }

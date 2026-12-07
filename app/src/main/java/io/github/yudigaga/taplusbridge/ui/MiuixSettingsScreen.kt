@@ -1,5 +1,7 @@
 package io.github.yudigaga.taplusbridge.ui
 
+import android.graphics.Rect
+import android.view.Display
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -11,8 +13,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onLayoutRectChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import io.github.yudigaga.taplusbridge.runtime.RuntimePublisher
@@ -34,9 +38,7 @@ object MiuixSettingsScreen {
         activity.enableEdgeToEdge()
         activity.setContent {
             SettingsTheme {
-                Scaffold(contentWindowInsets = WindowInsets(0, 0, 0, 0)) {
-                    SettingsApplication(activity, controller)
-                }
+                SettingsApplication(activity, controller)
             }
         }
     }
@@ -60,6 +62,9 @@ object MiuixSettingsScreen {
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = HOME, pageCount = { 4 })
     var page by rememberSaveable { mutableIntStateOf(HOME) }
+    var windowPreviewBounds by remember { mutableStateOf<Rect?>(null) }
+    var settingsBounds by remember { mutableStateOf<IntRect?>(null) }
+    val isRecognitionPage = pagerState.currentPage == RECOGNITION
     var revision by remember { mutableIntStateOf(0) }
     var snapshot by remember { mutableStateOf(controller.snapshot()) }
     var sourceScope by remember { mutableStateOf(controller.sourceScope()) }
@@ -105,18 +110,38 @@ object MiuixSettingsScreen {
         LiquidGlassNavigationItem("规则", SettingsIcons.Rules, "nav.rules"),
     )
     BackHandler(page != HOME) { scope.launch { pagerState.animateScrollToPage(HOME) } }
-    Box(Modifier.fillMaxSize().testTag("settings.root")) {
-        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize().padding(bottom = 112.dp), key = { it }) { index ->
-            when (index) {
-                HOME -> OverviewSettingsScreen(snapshot, sourceScope, sourceScopeError, controller, refresh)
-                RECOGNITION -> DragSettingsScreen(controller, onSaved = refresh)
-                APPS -> SourceScopeSettingsScreen(controller, apps, onSaved = refresh)
-                RULES -> RuleSettingsScreen(controller, apps, revision, snapshot.nativeEnabled, snapshot.cloudLinkHandoffEnabled, bottomBar = {}, onChanged = refresh)
+    Box(
+        Modifier.fillMaxSize().testTag("settings.root")
+            .onLayoutRectChanged(debounceMillis = 0) { settingsBounds = it.boundsInScreen },
+    ) {
+        Scaffold(contentWindowInsets = WindowInsets(0, 0, 0, 0)) {
+            Box(Modifier.fillMaxSize()) {
+                HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize().padding(bottom = 112.dp), key = { it }) { index ->
+                    when (index) {
+                        HOME -> OverviewSettingsScreen(snapshot, sourceScope, sourceScopeError, controller, refresh)
+                        RECOGNITION -> DragSettingsScreen(
+                            controller,
+                            onSaved = refresh,
+                            isCurrentPage = isRecognitionPage,
+                            onWindowPreview = { windowPreviewBounds = it },
+                        )
+                        APPS -> SourceScopeSettingsScreen(controller, apps, onSaved = refresh)
+                        RULES -> RuleSettingsScreen(controller, apps, revision, snapshot.nativeEnabled, snapshot.cloudLinkHandoffEnabled, bottomBar = {}, onChanged = refresh)
+                    }
+                }
+                LiquidGlassNavigationBar(selected = page, items = navigationItems,
+                    onSelected = { target -> scope.launch { pagerState.animateScrollToPage(target) } },
+                    modifier = Modifier.align(Alignment.BottomCenter))
             }
         }
-        LiquidGlassNavigationBar(selected = page, items = navigationItems,
-            onSelected = { target -> scope.launch { pagerState.animateScrollToPage(target) } },
-            modifier = Modifier.align(Alignment.BottomCenter))
+        // Draw after the Scaffold so its dialog host cannot cover the outline.
+        val bounds = windowPreviewBounds
+        val viewport = settingsBounds
+        if (isRecognitionPage && bounds != null && viewport != null && !activity.isInMultiWindowMode &&
+            activity.window.decorView.display?.displayId == Display.DEFAULT_DISPLAY
+        ) {
+            ResultWindowPreviewFrame(bounds, viewport, Modifier.matchParentSize())
+        }
     }
 }
 

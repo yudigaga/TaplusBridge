@@ -1,7 +1,7 @@
 apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
-def taplusSigningFile = rootProject.file('keystore.properties')
+def taplusSigningFile = new File(System.getenv('TAPLUS_OFFICIAL_CONFIG'))
 def taplusSigningProperties = new Properties()
 if (taplusSigningFile.exists()) {
     taplusSigningFile.withInputStream { taplusSigningProperties.load(it) }
@@ -14,13 +14,13 @@ android {
         applicationId 'io.github.yudigaga.taplusbridge'
         minSdk 28
         targetSdk 35
-        versionCode 85
-        versionName '0.15.53'
+        versionCode 103
+        versionName '0.15.71'
     }
     signingConfigs {
         taplusRelease {
             if (taplusSigningFile.exists()) {
-                storeFile rootProject.file(taplusSigningProperties.getProperty('storeFile', ''))
+                storeFile taplusSigningFile.parentFile.toPath().resolve(taplusSigningProperties.getProperty('storeFile', '')).normalize().toFile()
                 storePassword taplusSigningProperties.getProperty('storePassword')
                 keyAlias taplusSigningProperties.getProperty('keyAlias')
                 keyPassword taplusSigningProperties.getProperty('keyPassword')

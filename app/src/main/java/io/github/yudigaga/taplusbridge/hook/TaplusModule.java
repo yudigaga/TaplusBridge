@@ -85,21 +85,34 @@ public final class TaplusModule extends XposedModule {
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                         int depth = enterGeneration();
                         try {
+                            if (depth == 0 && chain.getArg(0) instanceof Context context) {
+                                Intent continued = HostResultWindowHooks.continuedTarget(context, chain.getArg(1));
+                                if (continued != null) return continued;
+                            }
                             Object original = chain.proceed();
                             if (depth != 0 || !(chain.getArg(0) instanceof Context context)
                                     || (original != null && !(original instanceof Intent))) return original;
                             try {
-                                if (!supportedHost(context)) return original;
-                                return routeRecommendation(context, chain.getArg(1), (Intent) original, access);
+                                Object model = chain.getArg(1);
+                                if (!supportedHost(context))
+                                    return HostResultWindowHooks.isCardRequest(context, model) ? null : original;
+                                Intent routed = routeRecommendation(context, model, (Intent) original, access);
+                                return HostResultWindowHooks.finalResult(context, model, routed);
                             } catch (Throwable failure) {
                                 reportFailure(failure);
-                                return HostCaptureAction.isAction(chain.getArg(1))
+                                return HostResultWindowHooks.isCardRequest(context, chain.getArg(1))
+                                        || HostCaptureAction.isAction(chain.getArg(1))
                                         || HostRecognitionEnhancer.isOwnedLinkCard(chain.getArg(1))
                                         || (recognitionHooks != null && recognitionHooks.isProbeRecommendation(chain.getArg(1))) ? null : original;
                             }
                         } finally { leaveGeneration(depth); }
                     });
             log(4, TAG, "Recommendation builder hook installed; host version checked on use");
+            try {
+                HostResultWindowHooks.install(this, loader, apps, info);
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                log(4, TAG, "Result card window hooks unavailable");
+            }
         } catch (Throwable failure) {
             log(5, TAG, "Recommendation hook unavailable: " + failure.getClass().getSimpleName());
         }
@@ -211,14 +224,21 @@ public final class TaplusModule extends XposedModule {
         extras.putParcelable("candidate", candidate == null ? null : new Intent(candidate));
         extras.putString("url", webUrl);
         extras.putString("source", source);
+        boolean cardThaw = !clipboard && HostResultWindowHooks.addThawReceiver(context, extras);
         Bundle response = BridgeTransport.call(context, BridgeContract.PREPARE, extras);
+        if (cardThaw && HostResultWindowHooks.takeThawReply(context, response)) return null;
         if (response != null && "browser_unavailable".equals(response.getString("reason"))) {
+            HostResultWindowHooks.alreadyReported(context);
             android.widget.Toast.makeText(context, "所选浏览器当前不可用，请在模块内重新选择", android.widget.Toast.LENGTH_LONG).show();
             return null;
         }
         if (response != null) {
             @SuppressWarnings("deprecation") Intent direct = response.getParcelable("direct");
             if (direct != null) return direct;
+        }
+        if (cardThaw && (response == null || !"no_match".equals(response.getString("reason")))) {
+            HostResultWindowHooks.declinedThaw(context);
+            return null;
         }
         String token = response == null ? null : response.getString("token");
         if (token == null || token.isEmpty() || token.length() > 256) {

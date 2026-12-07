@@ -1,5 +1,6 @@
 package io.github.yudigaga.taplusbridge.ui
 
+import android.graphics.Rect
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -7,6 +8,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
@@ -20,6 +22,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.yudigaga.taplusbridge.config.DragSettings
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels
+import io.github.yudigaga.taplusbridge.config.ResultWindowGeometry
 import io.github.yudigaga.taplusbridge.browser.BrowserStore
 import io.github.yudigaga.taplusbridge.runtime.RuntimePublisher
 import io.github.yudigaga.taplusbridge.translation.TranslationSettings
@@ -31,7 +34,12 @@ import top.yukonga.miuix.kmp.preference.CheckboxPreference
 import top.yukonga.miuix.kmp.preference.RadioButtonPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 
-@Composable internal fun DragSettingsScreen(controller: SettingsController, onSaved: () -> Unit) {
+@Composable internal fun DragSettingsScreen(
+    controller: SettingsController,
+    onSaved: () -> Unit,
+    isCurrentPage: Boolean,
+    onWindowPreview: (Rect?) -> Unit,
+) {
     val initial = remember(controller) { controller.getDragSettings() }
     val context = LocalContext.current
     val initialState = remember(controller) { controller.snapshot() }
@@ -55,6 +63,9 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
     var selected by rememberSaveable { mutableStateOf(ArrayList(initial.shareTargets)) }
     var query by rememberSaveable { mutableStateOf("") }
     var dialog by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && dialog == "result_window") dialog = null
+    }
     var choosingDirection by rememberSaveable { mutableStateOf<String?>(null) }
     var error by rememberSaveable { mutableStateOf("") }
     var runtimeStatus by remember { mutableStateOf(RuntimePublisher.status()) }
@@ -169,6 +180,8 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                         onClick = { dialog = "probe" }, modifier = Modifier.testTag("drag.group.probe"))
                     ArrowPreference(title = "长按与拖动", summary = if (enabled) "草稿已开启 · 计时、方向与分享" else "草稿已关闭 · 点击配置",
                         onClick = { dialog = "gesture" }, modifier = Modifier.testTag("drag.group.gesture"))
+                    ArrowPreference(title = "识别结果小窗", summary = "打开手势、初始大小和位置",
+                        onClick = { dialog = "result_window" })
                 }
             }
             item { QuietText("系统配置状态（不含 Lens）：$runtimeStatus", Modifier.padding(horizontal = 8.dp).testTag("drag.runtime_status")) }
@@ -179,6 +192,18 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
         onDismiss = { dialog = null }, onSaved = { translationMode = TranslationStore(context).load().mode })
     else if (dialog == "browser") BrowserSettingsDialog(
         onDismiss = { dialog = null }, onSaved = { browserPackage = BrowserStore(context).selectedPackage() })
+    else if (dialog == "result_window") {
+        if (isCurrentPage) {
+            val configuration = LocalConfiguration.current
+            ResultWindowSettingsDialog(
+                initial = remember(controller) { controller.getResultWindowSettings() },
+                onSave = controller::setResultWindowSettings,
+                onDismiss = { dialog = null },
+                usable = remember(context, configuration) { ResultWindowGeometry.usableBounds(context) },
+                onPreview = onWindowPreview,
+            )
+        }
+    }
     else dialog?.let { section ->
         val direction = choosingDirection
         val title = if (direction != null) "${directionLabel(direction)}操作" else when (section) {

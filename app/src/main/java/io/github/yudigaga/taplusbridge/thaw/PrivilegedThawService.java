@@ -32,13 +32,22 @@ public final class PrivilegedThawService extends IThawService.Stub {
                 && !"com.miui.contentextension".equals(pkg);
     }
     @Override public Bundle thaw(String pkg, int user, String id) {
+        return run(pkg, user, id, false);
+    }
+    @Override public Bundle enableRecognitionCard(String pkg, int user, String id) {
+        return run(pkg, user, id, true);
+    }
+    private Bundle run(String pkg, int user, String id, boolean recognitionCard) {
         int callerUid = caller.getAsInt();
-        if (!validRequestId(id) || !allowed(pkg, user, callerUid)) return response(false, -1, "invalid_request");
+        if (!validRequestId(id) || !allowed(pkg, user, callerUid) || recognitionCard && user != 0)
+            return response(false, -1, "invalid_request");
         if (stopped || !used.compareAndSet(false, true)) return response(false, -1, "unavailable");
         activeRequest = id; activeCaller = callerUid; activeThread = Thread.currentThread();
         try {
             if (stopped || Thread.currentThread().isInterrupted()) return response(false, -1, "cancelled");
-            BoundedCommandRunner.Outcome result = executor.run(RootCommandPolicy.enableCommand(pkg, user), COMMAND_TIMEOUT_MILLIS);
+            String command = recognitionCard ? RootCommandPolicy.enableRecognitionCardCommand(pkg)
+                    : RootCommandPolicy.enableCommand(pkg, user);
+            BoundedCommandRunner.Outcome result = executor.run(command, COMMAND_TIMEOUT_MILLIS);
             return response(result.completed, result.exitCode, result.successful() ? "" : result.completed ? "denied" : "incomplete");
         } catch (InterruptedException cancelled) {
             return response(false, -1, "cancelled");

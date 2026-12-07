@@ -5,5 +5,6 @@ import android.os.Bundle;
 interface IThawService {
     Bundle thaw(String packageName, int userId, String requestId) = 0;
     oneway void cancel(String requestId) = 1;
+    Bundle enableRecognitionCard(String packageName, int userId, String requestId) = 2;
     void destroy() = 16777114;
 }

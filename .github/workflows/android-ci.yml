@@ -26,6 +26,8 @@ jobs:
       - name: Install Android SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"'
       - name: Run Android unit tests and Release lint
+        env:
+          TAPLUS_OFFICIAL_CONFIG: ${{ runner.temp }}/taplusbridge-unused-signing.properties
         run: bash ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease
       - name: Run archive reader tests
         run: python3 -m unittest discover -s tools -p 'test_*.py'

@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import rikka.shizuku.Shizuku;
 
 /** App-process permission and lifetime handling; no automatic permission prompts or Root fallback. */
@@ -81,6 +82,10 @@ public final class ShizukuAccess {
         }
     }
     static BoundedCommandRunner.Outcome thaw(Context context, String pkg, int user) {
+        return thaw(context, pkg, user, null);
+    }
+    static BoundedCommandRunner.Outcome thaw(Context context, String pkg, int user,
+            BooleanSupplier recognitionCardPermitted) {
         if (Looper.myLooper() == Looper.getMainLooper()) return ShizukuThawClient.failure("Shizuku 解冻需要后台线程");
         if (!granted()) return ShizukuThawClient.failure("Shizuku 未运行或未授权，请先在模块中授权");
         try { if (Shizuku.getUid() != 0 && Shizuku.getUid() != 2000) return ShizukuThawClient.failure("Shizuku 身份不受支持"); }
@@ -90,7 +95,7 @@ public final class ShizukuAccess {
         try {
             IThawService service = binding.await();
             if (service == null) return ShizukuThawClient.failure("Shizuku 解冻服务连接超时");
-            return ShizukuThawClient.call(service, pkg, user, id, 12_000L);
+            return ShizukuThawClient.call(service, pkg, user, id, 12_000L, recognitionCardPermitted);
         } catch (InterruptedException cancelled) {
             Thread.currentThread().interrupt(); return ShizukuThawClient.failure("操作已取消");
         } catch (RuntimeException failed) { return ShizukuThawClient.failure("Shizuku 解冻服务不可用"); }

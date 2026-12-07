@@ -8,11 +8,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 /** Bounds a remote call even if its Binder thread stalls; cancellation never opens the target. */
 final class ShizukuThawClient {
     private ShizukuThawClient() { }
     static BoundedCommandRunner.Outcome call(IThawService service, String pkg, int user, String id, long timeout) {
+        return call(service, pkg, user, id, timeout, null);
+    }
+    static BoundedCommandRunner.Outcome call(IThawService service, String pkg, int user, String id, long timeout,
+            BooleanSupplier recognitionCardPermitted) {
         if (service == null || timeout <= 0) return failure("Shizuku 服务未连接");
         ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
             Thread thread = new Thread(task, "TaplusBridge-shizuku-call"); thread.setDaemon(true); return thread;
@@ -21,7 +26,11 @@ final class ShizukuThawClient {
         boolean completed = false;
         try {
             if (Thread.currentThread().isInterrupted()) return failure("操作已取消");
-            pending = worker.submit(() -> service.thaw(pkg, user, id));
+            pending = worker.submit(() -> {
+                if (recognitionCardPermitted == null) return service.thaw(pkg, user, id);
+                if (!recognitionCardPermitted.getAsBoolean()) return PrivilegedThawService.response(false, -1, "cancelled");
+                return service.enableRecognitionCard(pkg, user, id);
+            });
             Bundle result = pending.get(timeout, TimeUnit.MILLISECONDS);
             if (result == null || result.getInt("protocol", -1) != PrivilegedThawService.PROTOCOL) return failure("Shizuku 服务协议不匹配");
             boolean finished = result.getBoolean("completed"); int exit = result.getInt("exit", -1);

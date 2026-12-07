@@ -21,4 +21,9 @@ final class RootCommandPolicy {
         String target = " --user " + userId + " " + packageName;
         return "pm enable" + target + " && pm unhide" + target;
     }
+
+    static String enableRecognitionCardCommand(String packageName) {
+        if (!validPackage(packageName)) throw new IllegalArgumentException("Invalid package");
+        return "pm enable --user 0 " + packageName;
+    }
 }

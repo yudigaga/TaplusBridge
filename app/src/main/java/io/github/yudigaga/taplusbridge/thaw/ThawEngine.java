@@ -3,9 +3,13 @@ package io.github.yudigaga.taplusbridge.thaw;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.os.UserManager;
+import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
+import java.util.function.BooleanSupplier;
 
 /** Current-profile thawing. Call from a worker thread; opening the target belongs to the UI. */
 public final class ThawEngine {
@@ -54,6 +58,38 @@ public final class ThawEngine {
         } catch (RuntimeException error) {
             return failure("解冻服务不可用：" + error.getClass().getSimpleName());
         }
+    }
+
+    public static boolean isRecognitionCardUserDisabled(Context context, String packageName) {
+        if (Process.myUid() / 100000 != 0 || !RootCommandPolicy.validPackage(packageName)
+                || BridgeContract.HOST_PACKAGE.equals(packageName) || context.getPackageName().equals(packageName)) return false;
+        try {
+            if (!recognitionCardControlAllowed(context)) return false;
+            PackageManager pm = context.getPackageManager();
+            ApplicationInfo app = pm.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS);
+            return (app.flags & ApplicationInfo.FLAG_INSTALLED) != 0 && (app.flags & ApplicationInfo.FLAG_SUSPENDED) == 0
+                    && app.uid / 100000 == 0 && !app.enabled
+                    && pm.getApplicationEnabledSetting(packageName) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER;
+        } catch (PackageManager.NameNotFoundException | RuntimeException unavailable) { return false; }
+    }
+
+    /** Only enables a visible, user-disabled package selected by the host's active card. */
+    public static boolean thawRecognitionCard(Context context, String packageName, Mode mode, BooleanSupplier current) {
+        if (onMainThread() || mode == null) return false;
+        BooleanSupplier permitted = () -> !Thread.currentThread().isInterrupted() && current.getAsBoolean()
+                && isRecognitionCardUserDisabled(context, packageName);
+        if (!permitted.getAsBoolean()) return false;
+        BoundedCommandRunner.Outcome result = mode == Mode.ROOT
+                ? BoundedCommandRunner.root(RootCommandPolicy.enableRecognitionCardCommand(packageName))
+                : ShizukuAccess.thaw(context, packageName, 0, permitted);
+        return result.successful() && current.getAsBoolean() && waitForReady(context, packageName).success
+                && recognitionCardControlAllowed(context);
+    }
+
+    private static boolean recognitionCardControlAllowed(Context context) {
+        UserManager user = context.getSystemService(UserManager.class);
+        return Build.VERSION.SDK_INT >= 31 && user != null && user.isUserForeground()
+                && !user.isManagedProfile() && !user.hasUserRestriction(UserManager.DISALLOW_APPS_CONTROL);
     }
 
     /** Worker-thread Root authorization check. Does not change package state. */

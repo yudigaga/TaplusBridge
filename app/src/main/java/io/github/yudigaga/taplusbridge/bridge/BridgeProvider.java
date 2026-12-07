@@ -13,8 +13,10 @@ import android.graphics.drawable.Drawable;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.ResultReceiver;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
@@ -22,10 +24,12 @@ import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.capture.CaptureBroker;
 import io.github.yudigaga.taplusbridge.capture.CaptureLease;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
+import io.github.yudigaga.taplusbridge.recognition.BatchLinks;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
 import io.github.yudigaga.taplusbridge.runtime.ModuleProcessLifecycle;
 
 public final class BridgeProvider extends ContentProvider {
+    private final RecognitionCardThaw cardThaw = new RecognitionCardThaw();
     @Override public boolean onCreate() {
         IceRuleRouting.registerPackageInvalidationReceiver(getContext(), null);
         return true;
@@ -67,7 +71,7 @@ public final class BridgeProvider extends ContentProvider {
                 && !"recognition_status".equals(method) && !"capture_available".equals(method)
                 && !"capture_arm".equals(method) && !"probe_arm".equals(method) && !"probe_status".equals(method) && !"capture_cancel".equals(method)
                 && !"source_scope".equals(method) && !"lens_config".equals(method)
-                && !"recognition_channels".equals(method)
+                && !"recognition_channels".equals(method) && !"result_window_settings".equals(method)
                 && !"translation_prepare".equals(method)
                 && !"action_target".equals(method)
                 && !"link_choice_prepare".equals(method)
@@ -80,6 +84,16 @@ public final class BridgeProvider extends ContentProvider {
         try {
             PackageInfo host = context.getPackageManager().getPackageInfo(BridgeContract.HOST_PACKAGE, 0);
             if (!HostPolicy.supportedVersion(host.versionName, host.getLongVersionCode())) return declined("unsupported_host");
+            if ("result_window_settings".equals(method)) {
+                if (arg != null || extras == null || !extras.isEmpty()) return Bundle.EMPTY;
+                ConfigStore config = new ConfigStore(context);
+                return ConfigStore.readCommitted(() -> {
+                    if (!config.enabled() || !config.recognitionEnabled()) return Bundle.EMPTY;
+                    Bundle result = new Bundle();
+                    result.putString("settings", config.getResultWindowSettings().toJson());
+                    return result;
+                });
+            }
             if ("action_target".equals(method)) {
                 if (arg != null || extras == null || !java.util.Set.of("kind", "source").containsAll(extras.keySet())
                         || !(extras.get("kind") instanceof String kind)
@@ -185,6 +199,19 @@ public final class BridgeProvider extends ContentProvider {
                             io.github.yudigaga.taplusbridge.config.RecognitionChannels.Channel.CLIPBOARD))) return declined("recognition_disabled");
             // A host IPC cannot impersonate an explicit choice made in our own foreground UI.
             if (extras != null && extras.containsKey("explicit_target")) return declined("invalid_request");
+            ResultReceiver cardReceiver = null;
+            long cardRequest = 0;
+            if (extras != null && extras.containsKey(RecognitionCardThaw.RECEIVER)) {
+                if (!BridgeContract.PREPARE.equals(method) || arg != null || uid / 100000 != 0
+                        || host.applicationInfo == null || host.applicationInfo.uid != uid
+                        || extras.containsKey(BatchLinks.LINKS_KEY)
+                        || extras.get("source") != null && !(extras.get("source") instanceof String)
+                        || extras.containsKey("clipboard") && !Boolean.FALSE.equals(extras.get("clipboard")))
+                    return declined("invalid_request");
+                cardReceiver = cardReceiver(extras);
+                if (cardReceiver == null) return declined("invalid_request");
+                cardRequest = cardThaw.begin();
+            }
             boolean ephemeral = extras != null && extras.getBoolean("ephemeral");
             if (ephemeral) {
                 // Captured HTTP must match current rules, never a global choice or stale launcher.
@@ -204,6 +231,13 @@ public final class BridgeProvider extends ContentProvider {
                 Bundle result = new Bundle(); result.putParcelable("direct", direct);
                 recordRequest(context); return result;
             }
+            if (cardReceiver != null) {
+                String policyDenial = RecognitionCardThaw.policyDenial(context, extras.getString("source"));
+                if (policyDenial != null) return declined(policyDenial);
+                Bundle result = cardThaw.prepare(context, extras, plan, cardReceiver, uid, cardRequest);
+                if (result.getBoolean("card_thaw_pending")) recordRequest(context);
+                return result;
+            }
             String token = ephemeral ? EphemeralTicketStore.issue(extras) : new TicketStore(context).issue(extras);
             Bundle result = new Bundle();
             if (token != null) {
@@ -213,6 +247,11 @@ public final class BridgeProvider extends ContentProvider {
             return result;
         } catch (Exception e) { return declined("exception"); }
         finally { Binder.restoreCallingIdentity(identity); }
+    }
+    @SuppressWarnings("deprecation")
+    private static ResultReceiver cardReceiver(Bundle request) {
+        if (Build.VERSION.SDK_INT >= 33) return request.getParcelable(RecognitionCardThaw.RECEIVER, ResultReceiver.class);
+        return request.get(RecognitionCardThaw.RECEIVER) instanceof ResultReceiver receiver ? receiver : null;
     }
     private static Bundle declined(String reason) {
         Bundle response = new Bundle(); response.putString("reason", reason); return response;

@@ -6,6 +6,13 @@ import static org.junit.Assert.*;
 
 public class RootCommandPolicyTest {
     @Test
+    public void recognitionCardCanOnlyEnableThePrimaryUsersPackage() {
+        assertEquals("pm enable --user 0 com.example.reader", RootCommandPolicy.enableRecognitionCardCommand("com.example.reader"));
+        assertThrows(IllegalArgumentException.class,
+                () -> RootCommandPolicy.enableRecognitionCardCommand("com.example.reader/Other"));
+    }
+
+    @Test
     public void unfreezeAlwaysNamesCurrentProfileExplicitly() {
         String command = RootCommandPolicy.enableCommand("com.example.Target_app", 10);
         assertEquals("pm enable --user 10 com.example.Target_app && pm unhide --user 10 com.example.Target_app", command);

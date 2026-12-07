@@ -2,20 +2,40 @@ package io.github.yudigaga.taplusbridge.ui
 
 import android.content.Context
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Insets
+import android.graphics.Rect
+import android.os.Build
+import android.view.DisplayCutout
+import android.view.Surface
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.WindowMetrics
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.IntSize
 import io.github.yudigaga.taplusbridge.config.ConfigStore
 import io.github.yudigaga.taplusbridge.config.DragSettings
+import io.github.yudigaga.taplusbridge.config.ResultWindowGeometry
+import io.github.yudigaga.taplusbridge.config.ResultWindowSettings
+import io.github.yudigaga.taplusbridge.config.ResultWindowSettings.Placement
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
+import io.github.yudigaga.taplusbridge.hook.ResultWindowLaunchAndroidTest
 import io.github.yudigaga.taplusbridge.rules.RuleRepository
 import io.github.yudigaga.taplusbridge.thaw.ThawEngine
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -26,7 +46,24 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowWindowManagerImpl
 import java.io.File
+
+@Implements(className = "android.view.WindowManagerImpl", isInAndroidSdk = false, minSdk = 30)
+class PreviewDisplayMetricsShadow : ShadowWindowManagerImpl() {
+    @Implementation
+    protected fun getMaximumWindowMetrics(): WindowMetrics {
+        val cutout = DisplayCutout(Rect(12, 38, 0, 0), listOf(Rect(0, 100, 12, 150), Rect(100, 0, 160, 38)))
+        val insets = WindowInsets.Builder()
+            .setInsetsIgnoringVisibility(WindowInsets.Type.statusBars(), Insets.of(0, 24, 0, 0))
+            .setInsetsIgnoringVisibility(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, 32))
+            .setDisplayCutout(cutout)
+            .build()
+        return WindowMetrics(Rect(0, 0, 390, 844), insets)
+    }
+}
 
 /** Exercises the shipped Activity and Miuix controls with real preferences and package queries. */
 @RunWith(RobolectricTestRunner::class)
@@ -124,6 +161,229 @@ class MiuixSettingsScreenTest {
         compose.onNodeWithTag("nav.home").performClick()
         compose.onNodeWithTag("home.source_scope").assertDoesNotExist()
         compose.onNodeWithTag("home.drag").assertDoesNotExist()
+    }
+
+    @Test @Config(sdk = [28, 32])
+    fun resultWindowSettingsOpenFromRecognitionAndOnlySaveOnConfirmation() {
+        val initial = ResultWindowSettings.defaults()
+        compose.runOnIdle { ConfigStore(compose.activity).setResultWindowSettings(initial) }
+        compose.onNodeWithTag("nav.recognition").performClick()
+        val entry = "识别结果小窗"
+        compose.onNodeWithTag("drag.list").performScrollToNode(hasText(entry))
+        compose.onNodeWithText(entry).performClick()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            compose.onNodeWithText("当前系统版本不支持识别结果小窗").assertIsDisplayed()
+            compose.onNodeWithText("保存").assertIsNotEnabled()
+            compose.onNodeWithText("取消").performClick()
+            compose.runOnIdle { assertEquals(initial, ConfigStore(compose.activity).getResultWindowSettings()) }
+            return
+        }
+        compose.onNodeWithText("1500 px").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("默认使用脚本的初始位置和大小。").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("蓝框显示提交给系统的范围，实际小窗由系统调整。").assertExists()
+        compose.onNodeWithText("单击正常打开，长按小窗打开").assertIsDisplayed()
+        setWindowPixels("宽度", 155)
+        setWindowPixels("高度", 285)
+        compose.onNodeWithText("单击小窗打开").performClick()
+        compose.onNodeWithText("长按正常打开").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(initial, ConfigStore(compose.activity).getResultWindowSettings()) }
+        compose.onNodeWithText("取消").performClick()
+        compose.onNodeWithText("小窗设置").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(initial, ConfigStore(compose.activity).getResultWindowSettings()) }
+
+        compose.onNodeWithText(entry).performClick()
+        compose.onNodeWithText("单击正常打开，长按小窗打开").assertIsDisplayed()
+        compose.onNodeWithText("单击小窗打开").performClick()
+        compose.onNodeWithText("保存").performClick()
+        compose.onNodeWithText("小窗设置").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(ResultWindowSettings(true), ConfigStore(compose.activity).getResultWindowSettings())
+            assertNull(Shadows.shadowOf(compose.activity).nextStartedActivity)
+        }
+        compose.onNodeWithText(entry).performClick()
+        compose.onNodeWithText("长按正常打开").assertIsDisplayed()
+        setWindowPixels("宽度", 302)
+        setWindowPixels("高度", 460)
+        setWindowPixels("左边位置", 85)
+        setWindowPixels("顶部位置", 15)
+        compose.runOnIdle {
+            assertEquals(ResultWindowSettings(true), ConfigStore(compose.activity).getResultWindowSettings())
+        }
+        compose.onNodeWithText("保存").performClick()
+        compose.onNodeWithText("小窗设置").assertDoesNotExist()
+        compose.runOnIdle {
+            val stored = ConfigStore(compose.activity).getResultWindowSettings()
+            val serialized = JSONObject(stored.toJson()).getJSONObject("initialBoundsPx")
+            assertTrue(stored.swapGestures())
+            assertEquals(302, serialized.getInt("width"))
+            assertEquals(460, serialized.getInt("height"))
+            assertEquals(85, serialized.getInt("left"))
+            assertEquals(15, serialized.getInt("top"))
+        }
+        compose.onNodeWithText(entry).performClick()
+        compose.onNodeWithText("302 px").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("460 px").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test @Config(sdk = [32], shadows = [PreviewDisplayMetricsShadow::class])
+    fun draggingWindowWidthFromRecognitionShowsTheRequestedBoundsPreview() {
+        openResultWindowSettings()
+
+        val slider = compose.onNodeWithContentDescription("宽度").performScrollTo()
+        val previous = slider.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        slider.performTouchInput { swipeLeft(startX = width * 0.55f, endX = width * 0.2f) }
+        assertNotEquals(previous, slider.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+
+        compose.onNodeWithTag("result_window.preview.frame").assertIsDisplayed()
+        compose.onNodeWithText("蓝框显示提交给系统的范围，实际小窗由系统调整。").assertExists()
+        val frame = compose.onNodeWithTag("result_window.preview.frame").fetchSemanticsNode()
+        assertEquals(Offset(200f, 400f), frame.positionOnScreen)
+        assertEquals(IntSize(190, 444), frame.size)
+    }
+
+    @Test @Config(sdk = [32], qualifiers = "w844dp-h390dp-land-mdpi")
+    fun landscapeDefaultPreviewUsesScriptPixelsFromTheSettingsEntry() {
+        compose.runOnIdle {
+            val display = checkNotNull(compose.activity.window.decorView.display)
+            Shadows.shadowOf(display).setRotation(Surface.ROTATION_90)
+        }
+        openResultWindowSettings()
+        compose.onNodeWithText("1300 px").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("2167 px").performScrollTo().assertIsDisplayed()
+
+        setWindowPixels("顶部位置", 70)
+        compose.onNodeWithText("70 px").assertIsDisplayed()
+        val root = compose.onNodeWithTag("settings.root").fetchSemanticsNode()
+        val frame = compose.onNodeWithTag("result_window.preview.frame").assertIsDisplayed().fetchSemanticsNode()
+        assertEquals(Offset(150f, 70f), frame.positionOnScreen)
+        assertEquals(IntSize(root.size.width - 150, root.size.height - 70), frame.size)
+        assertEquals(
+            Rect(150, 70, 1450, 2237),
+            ResultWindowLaunchAndroidTest.boundsInLaunchOptions(Placement(1300, 2167, 150, 70).bounds()),
+        )
+    }
+
+    @Test @Config(sdk = [32], shadows = [PreviewDisplayMetricsShadow::class])
+    fun windowPreviewPaintsAboveTheSettingsCardAndAllowsSliderTouches() {
+        compose.runOnIdle {
+            ConfigStore(compose.activity).setResultWindowSettings(
+                ResultWindowSettings(false, Placement(227, 697, 88, 77)),
+            )
+        }
+        openResultWindowSettings()
+        val title = compose.onNodeWithText("小窗设置").assertIsDisplayed().fetchSemanticsNode()
+        val bounds = Rect(88, 77, 390, 774)
+        val borderX = bounds.left + 1
+        val panelY = title.positionOnScreen.y.toInt() + title.size.height / 2
+        val exposedY = bounds.top + 8
+        assertTrue(panelY in (exposedY + 30) until (bounds.bottom - 2))
+        val before = sampleSettingsWindow(borderX, panelY, exposedY)
+        assertEquals("The sample lies on the solid settings card", before[0], before[1])
+        assertNotEquals("The exposed sample lies outside the settings card", before[0], before[2])
+
+        setWindowPixels("宽度", 302)
+        val preview = compose.onNodeWithTag("result_window.preview.frame").assertIsDisplayed()
+        val painted = sampleSettingsWindow(borderX, panelY, exposedY)
+        assertNotEquals("The exposed segment contains the preview border", before[2], painted[2])
+        assertEquals("The solid card beside the border is unchanged", before[1], painted[1])
+        val readings = "before=${before.joinToString { it.toUInt().toString(16) }}, " +
+            "with preview=${painted.joinToString { it.toUInt().toString(16) }}"
+        assertNotEquals("The preview border must paint over the solid settings card ($readings)", before[0], painted[0])
+        assertEquals("The visible border has the same color inside and outside the card", painted[2], painted[0])
+
+        val slider = compose.onNodeWithContentDescription("宽度").performScrollTo()
+        val previous = slider.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        slider.performTouchInput { swipeLeft(startX = width * 0.8f, endX = width * 0.35f) }
+        assertNotEquals(previous, slider.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        preview.assertIsDisplayed()
+    }
+
+    private fun sampleSettingsWindow(borderX: Int, panelY: Int, exposedY: Int): IntArray = compose.runOnIdle {
+        val decor = compose.activity.window.decorView
+        val origin = IntArray(2).also(decor::getLocationOnScreen)
+        val bitmap = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+        try {
+            decor.draw(Canvas(bitmap))
+            val x = borderX - origin[0]
+            intArrayOf(
+                bitmap.getPixel(x, panelY - origin[1]),
+                bitmap.getPixel(x + 6, panelY - origin[1]),
+                bitmap.getPixel(x, exposedY - origin[1]),
+            )
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test @Config(sdk = [32], shadows = [PreviewDisplayMetricsShadow::class])
+    fun windowPreviewMatchesTheLaunchBoundsAndClearsOnCancelAndSave() {
+        val initial = ResultWindowSettings(false, Placement(227, 426, 50, 212))
+        compose.runOnIdle {
+            compose.activity.findViewById<View>(android.R.id.content).setPadding(7, 11, 0, 0)
+            ConfigStore(compose.activity).setResultWindowSettings(initial)
+        }
+        openResultWindowSettings()
+        val preview = compose.onNodeWithTag("result_window.preview.frame")
+        preview.assertDoesNotExist()
+
+        val first = Placement(302, 464, 88, 38)
+        setWindowDraft(first)
+        assertWindowPreview(first, Rect(88, 38, 390, 502))
+
+        val second = Placement(189, 619, 12, 193)
+        setWindowDraft(second)
+        assertWindowPreview(second, Rect(12, 193, 201, 812))
+        compose.runOnIdle { assertEquals(initial, ConfigStore(compose.activity).getResultWindowSettings()) }
+        compose.onNodeWithText("取消").performTouchInput { click() }
+        preview.assertDoesNotExist()
+        compose.runOnIdle { assertEquals(initial, ConfigStore(compose.activity).getResultWindowSettings()) }
+
+        compose.onNodeWithText("识别结果小窗").performClick()
+        preview.assertDoesNotExist()
+        setWindowDraft(first)
+        preview.assertIsDisplayed()
+        compose.onNodeWithText("保存").performTouchInput { click() }
+        preview.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(ResultWindowSettings(false, first), ConfigStore(compose.activity).getResultWindowSettings())
+            assertNull(Shadows.shadowOf(compose.activity).nextStartedActivity)
+        }
+    }
+
+    private fun openResultWindowSettings() {
+        compose.onNodeWithTag("nav.recognition").performClick()
+        val entry = "识别结果小窗"
+        compose.onNodeWithTag("drag.list").performScrollToNode(hasText(entry))
+        compose.onNodeWithText(entry).performClick()
+    }
+
+    private fun setWindowDraft(placement: Placement) {
+        setWindowPixels("宽度", placement.widthPx())
+        setWindowPixels("高度", placement.heightPx())
+        setWindowPixels("左边位置", placement.leftPx())
+        setWindowPixels("顶部位置", placement.topPx())
+    }
+
+    private fun assertWindowPreview(placement: Placement, expected: Rect, expectedLaunch: Rect = expected) {
+        val root = compose.onNodeWithTag("settings.root").fetchSemanticsNode()
+        assertEquals(Offset(7f, 11f), root.positionOnScreen)
+        val frame = compose.onNodeWithTag("result_window.preview.frame").assertIsDisplayed().fetchSemanticsNode()
+        assertEquals(Offset(expected.left.toFloat(), expected.top.toFloat()), frame.positionOnScreen)
+        assertEquals(IntSize(expected.width(), expected.height()), frame.size)
+        compose.runOnIdle {
+            val activity = compose.activity
+            val manager = checkNotNull(activity.getSystemService(WindowManager::class.java))
+            val usable = ResultWindowGeometry.usableBounds(manager.maximumWindowMetrics)
+            assertEquals(Rect(12, 38, 390, 812), usable)
+            assertEquals(expectedLaunch, ResultWindowLaunchAndroidTest.boundsInLaunchOptions(placement.bounds()))
+            assertNull(Shadows.shadowOf(activity).nextStartedActivity)
+        }
+    }
+
+    private fun setWindowPixels(label: String, pixels: Int) {
+        compose.onNodeWithContentDescription(label).performScrollTo().performSemanticsAction(SemanticsActions.SetProgress) {
+            it(pixels.toFloat())
+        }
     }
 
     @Test fun gestureDetailsStayHiddenUntilEnabledAndTargetPickerNeedsSelectedMode() {
