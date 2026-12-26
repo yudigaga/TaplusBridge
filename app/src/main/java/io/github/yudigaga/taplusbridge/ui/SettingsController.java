@@ -18,13 +18,17 @@ import io.github.yudigaga.taplusbridge.BuildConfig;
 import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
 import io.github.yudigaga.taplusbridge.bridge.IceRuleRouting;
 import io.github.yudigaga.taplusbridge.bridge.LaunchPlanner;
+import io.github.yudigaga.taplusbridge.browser.BrowserApps;
+import io.github.yudigaga.taplusbridge.browser.BrowserStore;
 import io.github.yudigaga.taplusbridge.capture.CaptureBroker;
 import io.github.yudigaga.taplusbridge.capture.IntentObservation;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.QueryCleanup;
 import io.github.yudigaga.taplusbridge.config.DragSettings;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.ResultWindowSettings;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
+import io.github.yudigaga.taplusbridge.config.AppPolicies;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
 import io.github.yudigaga.taplusbridge.routing.RouteRule;
 import io.github.yudigaga.taplusbridge.rules.LinkRuleEntry;
@@ -248,12 +252,29 @@ public final class SettingsController implements AutoCloseable {
         }
     }
     public void deleteIceRule(int manualIndex) { requireOpen(); ruleRepository.deleteManualRule(manualIndex); }
+    public void deleteManualRulesForTarget(String target, List<LinkRuleEntry> expected) {
+        requireOpen();
+        ruleRepository.deleteManualRulesForTarget(target, expected);
+        RuntimePublisher.publishSavedSettings(context);
+    }
     public void clearManualRules() { requireOpen(); ruleRepository.clearManualRules(); }
     public String exportRules() { return ruleRepository.exportManualRules(); }
-    public int importRules(String json) throws RuleConfigTransfer.TransferException {
+    public RuleRepository.ImportPreview previewRules(String json) throws RuleConfigTransfer.TransferException {
         requireOpen();
-        try { return ruleRepository.importManualRules(json); }
+        try { return ruleRepository.previewImport(json); }
         catch (IllegalArgumentException invalid) { throw new RuleConfigTransfer.TransferException("合并后的规则无效或超过768条、96个域名限制", invalid); }
+    }
+    public int confirmRules(RuleRepository.ImportPreview preview) {
+        requireOpen();
+        int count = ruleRepository.confirmImport(preview);
+        if (count > 0) RuntimePublisher.publishSavedSettings(context);
+        return count;
+    }
+    public QueryCleanup queryCleanup() { return config.queryCleanup(); }
+    public void setQueryCleanup(QueryCleanup cleanup) {
+        requireOpen();
+        config.setQueryCleanup(cleanup);
+        RuntimePublisher.publishSavedSettings(context);
     }
 
     public void saveRule(int index, String host, String target, String source, boolean subdomains, boolean convert) {
@@ -329,6 +350,13 @@ public final class SettingsController implements AutoCloseable {
     public void setNativeEnabled(boolean enabled) { requireOpen(); config.setNativeEnabled(enabled); }
     public void setLensEnabled(boolean enabled) {
         requireOpen(); config.setLensEnabled(enabled);
+        RuntimePublisher.publishSavedSettings(context);
+    }
+    public AppPolicies getAppPolicies() { return config.appPolicies(); }
+    public void setAppPolicy(String source, AppPolicies.Overrides overrides) {
+        requireOpen();
+        config.setAppPolicies(config.appPolicies().with(source, overrides));
+        CaptureBroker.cancelProbe(context);
         RuntimePublisher.publishSavedSettings(context);
     }
     public DragSettings getDragSettings() { return config.getDragSettings(); }
@@ -464,13 +492,14 @@ public final class SettingsController implements AutoCloseable {
     public enum PreviewStatus { MATCHED, NO_MATCH, AMBIGUOUS, INVALID }
     public static final class Preview {
         public final PreviewStatus status;
-        public final String title, detail, targetPackage, convertedUrl;
+        public final String sourceStatus, title, detail, targetPackage, convertedUrl;
         public final RouteRule rule;
         public final LinkRuleEntry entry;
-        private Preview(PreviewStatus status, String title, String detail, LinkRuleEntry entry, String convertedUrl) {
-            this(status, title, detail, entry, entry == null ? null : entry.targetPackage, convertedUrl);
+        private Preview(String sourceStatus, PreviewStatus status, String title, String detail) {
+            this(sourceStatus, status, title, detail, null, null, null);
         }
-        private Preview(PreviewStatus status, String title, String detail, LinkRuleEntry entry, String targetPackage, String convertedUrl) {
+        private Preview(String sourceStatus, PreviewStatus status, String title, String detail, LinkRuleEntry entry, String targetPackage, String convertedUrl) {
+            this.sourceStatus = sourceStatus;
             this.status = status; this.title = title; this.detail = detail; this.entry = entry;
             RouteRule projection = null;
             if (entry != null) try { projection = new RouteRule(entry.host, entry.targetPackage, entry.sourcePackage, true, false); }
@@ -480,27 +509,43 @@ public final class SettingsController implements AutoCloseable {
     }
     /** Pure preview: neither opens a page nor thaws an application. */
     public Preview matchPreview(String url, String source) {
-        String value = clean(url), origin = clean(source);
-        if (!io.github.yudigaga.taplusbridge.recognition.RouteLink.valid(value)) return new Preview(PreviewStatus.INVALID,
-                "链接格式无效", "请输入完整的网页、磁力或 ed2k 文件链接", null, null);
-        if (!origin.isEmpty() && !"*".equals(origin) && !RouteRule.validPackage(origin)) return new Preview(PreviewStatus.INVALID,
-                "来源包名无效", "来源可留空，或填写应用包名", null, null);
+        String value = io.github.yudigaga.taplusbridge.recognition.RouteLink.normalizePastedEd2k(clean(url)), origin = clean(source);
+        if (!origin.isEmpty() && !"*".equals(origin) && !RouteRule.validPackage(origin)) return new Preview("无法判断来源", PreviewStatus.INVALID,
+                "来源包名无效", "来源可留空，或填写应用包名");
         String normalizedSource = origin.isEmpty() || "*".equals(origin) ? null : origin;
+        SourceScopePolicy scope = sourceScope();
+        String sourceStatus = normalizedSource == null ? "未指定来源，仅检查通用规则"
+                : !scope.managed ? "来源范围沿用宿主设置"
+                : scope.allows(normalizedSource) ? "来源名单允许触发" : "来源名单禁止触发";
+        if (!io.github.yudigaga.taplusbridge.recognition.RouteLink.valid(value)) return new Preview(sourceStatus, PreviewStatus.INVALID,
+                "链接格式无效", "请输入完整的网页、磁力或 ed2k 文件链接");
         Bundle request = new Bundle(); request.putString("url", value); request.putString("source", normalizedSource);
         LaunchPlanner.PlanningResult planned = LaunchPlanner.planWithReason(context, request);
-        if ("ambiguous".equals(planned.reason())) return new Preview(PreviewStatus.AMBIGUOUS,
-                "存在多个已安装目标", "同优先级有多个已安装目标应用，请通过应用开关或手动规则选择；无感识别不会自动打开", null, null);
+        String cleaned = config.queryCleanup().clean(value);
+        if ("no_match".equals(planned.reason()) && io.github.yudigaga.taplusbridge.recognition.RouteLink.validHttp(value)) {
+            String browser = new BrowserStore(context).selectedPackage();
+            if (!browser.isEmpty()) {
+                if (BrowserApps.viewIntent(context, cleaned, browser) == null)
+                    return new Preview(sourceStatus, PreviewStatus.NO_MATCH, "未命中规则", "已选浏览器当前不可用\n" + browser);
+                return new Preview(sourceStatus, PreviewStatus.NO_MATCH, "未命中规则，普通网页可用" + appLabel(browser),
+                        "默认浏览器包名：" + browser + (cleaned.equals(value) ? "" : "\n按域名清理后\n" + cleaned),
+                        null, browser, cleaned);
+            }
+        }
+        if ("ambiguous".equals(planned.reason())) return new Preview(sourceStatus, PreviewStatus.AMBIGUOUS,
+                "存在多个已安装目标", "同优先级有多个已安装目标应用，请通过应用开关或手动规则选择；无感识别不会自动打开");
         LaunchPlanner.Plan plan = planned.plan();
-        if (plan == null) return new Preview("invalid_request".equals(planned.reason()) ? PreviewStatus.INVALID : PreviewStatus.NO_MATCH, "未匹配到可用规则",
+        if (plan == null) return new Preview(sourceStatus, "invalid_request".equals(planned.reason()) ? PreviewStatus.INVALID : PreviewStatus.NO_MATCH, "未匹配到可用规则",
                 ("disabled".equals(planned.reason()) ? "请先开启应用流转" : "target_missing".equals(planned.reason()) ? "候选应用未安装在当前用户中" : "当前来源和链接没有启用规则")
-                        + "；普通识别保留原打开方式，无感识别结束，不回放原网页", null, null);
+                        + "；普通识别保留原打开方式，无感识别结束，不回放原网页");
         LinkRuleEntry rule = IceRuleRouting.decide(context, value, normalizedSource).rule();
         if (rule != null && !plan.targetPackage().equals(rule.targetPackage)) rule = null;
-        String handoff = value.equals(plan.target().getDataString()) ? "链接保持原样，不改写地址"
+        String handoff = !cleaned.equals(value) ? "按域名清理后\n" + cleaned
+                : value.equals(plan.target().getDataString()) ? "链接保持原样，不改写地址"
                 : io.github.yudigaga.taplusbridge.recognition.RouteLink.protocolRule(
                         io.github.yudigaga.taplusbridge.recognition.RouteLink.ruleKey(value))
                         ? "仅规范协议头，文件名、哈希和参数保持原样" : "使用已适配的应用入口，保留对应分享信息；部分网盘在应用内网页打开";
-        return new Preview(PreviewStatus.MATCHED, "已匹配到" + appLabel(plan.targetPackage()),
+        return new Preview(sourceStatus, PreviewStatus.MATCHED, "已匹配到" + appLabel(plan.targetPackage()),
                 "目标包名：" + plan.targetPackage() + (rule == null ? "" : "\n匹配条件：" + rule.host
                         + "\n来源条件：" + ("*".equals(rule.sourcePackage) ? "所有应用" : appLabel(rule.sourcePackage))
                         + "\n规则来源：" + (LinkRuleEntry.SOURCE_MANUAL.equals(rule.source) ? "手动" : "在线"))

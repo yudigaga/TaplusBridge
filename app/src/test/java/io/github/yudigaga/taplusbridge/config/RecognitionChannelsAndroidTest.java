@@ -89,7 +89,7 @@ public final class RecognitionChannelsAndroidTest {
     @Test public void snapshotCarriesIndependentChoicesAndLegacyFiveKeepsAllSourcesEnabled()throws Exception {
         invoke(config,"setRecognitionChannel",new Class<?>[]{channelType(),boolean.class},channel("SERVER"),false);
         String raw=RuntimeSnapshot.from(context);
-        assertEquals(8,new JSONObject(raw).getInt("schema"));
+        assertEquals(9,new JSONObject(raw).getInt("schema"));
         assertFalse(new JSONObject(raw).getJSONObject(KEY).getBoolean("server"));
         RuntimeSnapshot snapshot=RuntimeSnapshot.parse(raw);
         Object choices=RuntimeSnapshot.class.getField("channels").get(snapshot);
@@ -118,6 +118,7 @@ public final class RecognitionChannelsAndroidTest {
 
     private static JSONObject legacySnapshot(String raw) throws Exception {
         JSONObject data=new JSONObject(raw);data.remove("routing_identity");
+        data.remove(AppPolicies.KEY);
         return data.put("native",true).put("independent",false).put("mode","ROOT")
                 .put("rules",new org.json.JSONArray());
     }

@@ -7,6 +7,7 @@ import android.os.Looper;
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
 import io.github.yudigaga.taplusbridge.rules.RuleRepository;
+import io.github.yudigaga.taplusbridge.browser.BrowserStore;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -22,11 +23,12 @@ public final class RuntimePublisher {
     private ModuleProcessLifecycle.Lease publicationLease;
     private volatile XposedService service;
     private volatile String message="等待框架连接，系统尚未确认配置";
-    private final SharedPreferences config,rules;
+    private final SharedPreferences config,rules,browser;
     private final SharedPreferences.OnSharedPreferenceChangeListener changed=(p,k)->schedule();
     private RuntimePublisher(Context context){
         app=context.getApplicationContext();config=app.getSharedPreferences("config",0);rules=app.getSharedPreferences(RuleRepository.PREFS,0);
         config.registerOnSharedPreferenceChangeListener(changed);rules.registerOnSharedPreferenceChangeListener(changed);
+        browser=app.getSharedPreferences(BrowserStore.PREFS,0);browser.registerOnSharedPreferenceChangeListener(changed);
         XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener(){
             public synchronized void onServiceBind(XposedService value){service=value;schedule();}
             public synchronized void onServiceDied(XposedService value){if(service==value){cancelPublication();service=null;message="框架连接已断开，系统尚未确认配置";}}
@@ -74,7 +76,8 @@ public final class RuntimePublisher {
             retry(expected,attempt);return;
         }
         try {
-            String raw=RuntimeSnapshot.from(app);RuntimeSnapshot snapshot=RuntimeSnapshot.parse(raw);
+            RuntimeSnapshot snapshot=RuntimeSnapshot.current(app);
+            String raw=snapshot.encode();
             if(expected!=generation.get())return;
             SharedPreferences target=current.getRemotePreferences(RuntimeSnapshot.GROUP);
             store(target,raw);
@@ -110,7 +113,7 @@ public final class RuntimePublisher {
         if(status!=null && snapshot.identity.equals(status.getString("identity")) && status.getBoolean("ready")
                 && (!snapshot.sourceScope.managed || status.getBoolean("scope_ready"))
                 && (!snapshot.scopeCapture || status.getBoolean("scope_capture_ready"))
-                && (!snapshot.scopeLinkProbe || status.getBoolean("scope_link_probe_ready")))
+                && (!snapshot.anyLinkProbe() || status.getBoolean("scope_link_probe_ready")))
         {
             message="系统已确认配置";
             configurationEvent("confirmed",snapshot);
@@ -121,6 +124,6 @@ public final class RuntimePublisher {
     }
     private static void configurationEvent(String stage,RuntimeSnapshot snapshot){
         android.util.Log.i("TaplusBridge","runtime config stage="+stage+" build="+snapshot.build
-                +" supplemental_tap="+(snapshot.scopeLinkProbe?"on":"off"));
+                +" supplemental_tap="+(snapshot.anyLinkProbe()?"on":"off"));
     }
 }

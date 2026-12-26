@@ -24,7 +24,7 @@ public final class ScopeCaptureStore {
         Thread t = new Thread(r, "TaplusBridge-scope-expiry"); t.setDaemon(true); return t;
     });
     private record Entry(String nonce, int owner, String identity, String source, long until,
-                         Bundle metadata, String kind, byte[] png, String url) {}
+                         Bundle metadata, String kind, byte[] png, String url, String[] structuredUrls) {}
     private Entry entry;
 
     public synchronized String issue(int owner, RuntimeSnapshot config, Bundle metadata, byte[] png) {
@@ -36,7 +36,12 @@ public final class ScopeCaptureStore {
     }
 
     public synchronized String issueImage(int owner, RuntimeSnapshot config, Bundle metadata, byte[] png, String url) {
-        return issue(owner, config, metadata, "image", png, url);
+        return issueImage(owner, config, metadata, png, url, null);
+    }
+
+    public synchronized String issueImage(int owner, RuntimeSnapshot config, Bundle metadata, byte[] png,
+                                          String url, String[] structuredUrls) {
+        return issue(owner, config, metadata, "image", png, url, structuredUrls);
     }
 
     public synchronized String issueResume(int owner, RuntimeSnapshot config, Bundle metadata) {
@@ -44,27 +49,43 @@ public final class ScopeCaptureStore {
     }
 
     public synchronized String issueContent(int owner, RuntimeSnapshot config, Bundle metadata, String text, String url) {
-        if (!ScopeCapturePayload.validContent(text)) throw new IllegalArgumentException("scope_content_invalid");
-        Bundle data = new Bundle(metadata); data.putString("text", text);
-        return issue(owner, config, data, "content", null, url);
+        return issueContent(owner, config, metadata, text, url, null);
+    }
+
+    public synchronized String issueContent(int owner, RuntimeSnapshot config, Bundle metadata, String text,
+                                            String url, String[] structuredUrls) {
+        boolean hasText = ScopeCapturePayload.validContent(text);
+        if (!hasText && (structuredUrls == null || (text != null && !text.isBlank())))
+            throw new IllegalArgumentException("scope_content_invalid");
+        Bundle data = new Bundle(metadata);
+        if (hasText) data.putString("text", text); else data.remove("text");
+        return issue(owner, config, data, "content", null, url, structuredUrls);
     }
 
     private String issue(int owner, RuntimeSnapshot config, Bundle metadata, String kind, byte[] png, String url) {
+        return issue(owner, config, metadata, kind, png, url, null);
+    }
+
+    private String issue(int owner, RuntimeSnapshot config, Bundle metadata, String kind, byte[] png, String url,
+                         String[] structuredUrls) {
         String source = metadata == null ? null : metadata.getString("source");
         boolean text = "text".equals(kind), image = "image".equals(kind);
         if (owner < 10000 || owner / 100000 != 0 || config == null || !config.enabled
-                || (image ? !config.scopeCapture : "content".equals(kind) ? !config.recognition : !config.scopeLinkProbe)
+                || (image ? !config.scopeCapture : "content".equals(kind) ? !config.recognition : !config.linkProbeFor(source))
                 || !config.sourceScope.managed || !config.sourceScope.allows(source)
-                || (url != null && (!config.scopeLinkProbe || !ScopeCapturePayload.validTextUrl(url)))
+                || (url != null && (!config.linkProbeFor(source) || !ScopeCapturePayload.validTextUrl(url)))
                 || (text && url == null)
                 || (image && (png == null || png.length < 8 || png.length > MAX_BYTES
                         || png[0] != (byte) 0x89 || png[1] != 'P' || png[2] != 'N' || png[3] != 'G')))
             throw new IllegalArgumentException("scope_capture_invalid");
+        String[] urls = structuredUrls == null ? null : ScopeCapturePayload.checkedStructuredUrls(structuredUrls);
+        Bundle data = new Bundle(metadata);
+        data.remove(ScopeCapturePayload.STRUCTURED_URLS_KEY);
         byte[] token = new byte[24]; random.nextBytes(token);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(token);
         clear();
         entry = new Entry(nonce, owner, config.identity, source, SystemClock.elapsedRealtime() + 10_000,
-                new Bundle(metadata), kind, image ? png.clone() : null, url);
+                data, kind, image ? png.clone() : null, url, urls);
         expiry.schedule(() -> expire(nonce), 10, TimeUnit.SECONDS);
         return nonce;
     }
@@ -76,13 +97,13 @@ public final class ScopeCaptureStore {
         entry = null;
         if (SystemClock.elapsedRealtime() >= current.until || config == null || !config.enabled
                 || ("image".equals(current.kind) ? !config.scopeCapture
-                    : "content".equals(current.kind) ? !config.recognition : !config.scopeLinkProbe)
+                    : "content".equals(current.kind) ? !config.recognition : !config.linkProbeFor(current.source))
                 || !config.identity.equals(current.identity) || !config.sourceScope.managed
                 || !config.sourceScope.allows(current.source)) {
             erase(current); return Bundle.EMPTY;
         }
         if (!"image".equals(current.kind)) {
-            Bundle result = new Bundle(current.metadata);
+            Bundle result = responseData(current);
             result.putString("kind", current.kind);
             if (current.url != null) result.putString("url", current.url); else result.remove("url");
             result.putInt("bytes", 0); result.remove("fd"); result.putString("scope_identity", current.identity);
@@ -96,7 +117,7 @@ public final class ScopeCaptureStore {
             sending = new CaptureIo.Write(new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]), current.png);
             writer.execute(sending);
             CaptureIo.expireReadEnd(pipe[0]);
-            Bundle result = new Bundle(current.metadata);
+            Bundle result = responseData(current);
             result.putString("scope_identity", current.identity);
             result.putString("kind", "image");
             if (current.url != null) result.putString("url", current.url); else result.remove("url");
@@ -110,12 +131,20 @@ public final class ScopeCaptureStore {
         }
     }
 
+    private static Bundle responseData(Entry entry) {
+        Bundle result = new Bundle(entry.metadata);
+        if (entry.structuredUrls != null)
+            result.putStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY, entry.structuredUrls.clone());
+        return result;
+    }
+
     public synchronized void nativeResult(String source) {
         nativeResult(source, true);
     }
     public synchronized void nativeResult(String source, boolean hasValidUrl) {
         if (entry != null && entry.source.equals(source)
-                && (hasValidUrl || !ScopeCapturePayload.validContent(entry.metadata.get("text")))) clear();
+                && (hasValidUrl || (entry.structuredUrls == null
+                    && !ScopeCapturePayload.validContent(entry.metadata.get("text"))))) clear();
     }
     private synchronized void expire(String nonce) { if (entry != null && entry.nonce.equals(nonce)) clear(); }
     public synchronized void clear() {

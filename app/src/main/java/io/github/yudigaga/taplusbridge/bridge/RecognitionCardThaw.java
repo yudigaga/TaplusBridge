@@ -23,12 +23,12 @@ final class RecognitionCardThaw {
     static final String UNAVAILABLE = "card_thaw_unavailable";
 
     @FunctionalInterface interface Enable {
-        boolean run(Context context, String target, ThawEngine.Mode mode, BooleanSupplier current);
+        boolean run(Context context, String target, ThawEngine.Mode mode, BooleanSupplier current, long attempt);
     }
 
     private record Handler(ComponentName component, int uid) {}
     private record Job(Context context, Bundle request, String targetPackage, Intent target,
-                       Handler handler, ResultReceiver receiver, int hostUid) {}
+                       Handler handler, ResultReceiver receiver, int hostUid, long attempt) {}
 
     private final Executor executor;
     private final Enable enable;
@@ -65,17 +65,25 @@ final class RecognitionCardThaw {
 
     Bundle prepare(Context context, Bundle request, LaunchPlanner.Plan plan, ResultReceiver receiver, int hostUid, long number) {
         String pkg = plan.targetPackage();
-        if (!ThawEngine.isRecognitionCardUserDisabled(context, pkg)) return unavailable();
+        long attempt = request.getLong(CardThawTrace.ATTEMPT);
+        boolean eligible = ThawEngine.isRecognitionCardUserDisabled(context, pkg);
+        CardThawTrace.reportState(attempt, "eligibility", eligible ? "accepted" : "rejected", context, pkg);
+        if (!eligible) return unavailable();
         Handler handler = resolve(context, plan, true);
-        if (handler == null) return unavailable();
+        if (handler == null) {
+            CardThawTrace.report(attempt, "prepare", "handler_unavailable");
+            return unavailable();
+        }
         Bundle snapshot = new Bundle(request);
         snapshot.remove(RECEIVER);
         Intent target = new Intent(plan.target());
-        Job job = new Job(context, snapshot, pkg, target, handler, receiver, hostUid);
+        Job job = new Job(context, snapshot, pkg, target, handler, receiver, hostUid, attempt);
         Bundle pending = new Bundle();
         pending.putBoolean("card_thaw_pending", true);
         pending.putParcelable("card_target", new Intent(target).setComponent(handler.component()));
-        return enqueue(job, number) ? pending : unavailable();
+        if (enqueue(job, number)) return pending;
+        CardThawTrace.report(attempt, "prepare", "not_queued");
+        return unavailable();
     }
 
     private synchronized boolean enqueue(Job job, long number) {
@@ -111,12 +119,17 @@ final class RecognitionCardThaw {
                 }
                 Intent target = complete(job);
                 synchronized (this) {
-                    if (latest != job) continue;
+                    if (latest != job) {
+                        CardThawTrace.report(job.attempt(), "worker", "superseded");
+                        continue;
+                    }
                     latest = null;
                     Bundle data = new Bundle();
                     if (target != null) data.putParcelable("target", target);
                     try { job.receiver().send(target == null ? 0 : 1, data); }
-                    catch (RuntimeException receiverUnavailable) { /* The host may have already closed the card. */ }
+                    catch (RuntimeException receiverUnavailable) {
+                        CardThawTrace.report(job.attempt(), "worker", "receiver_unavailable");
+                    }
                 }
             }
         }
@@ -125,18 +138,27 @@ final class RecognitionCardThaw {
     private Intent complete(Job job) {
         try {
             LaunchPlanner.Plan before = currentPlan(job);
-            if (before == null || !job.handler().equals(resolve(job.context(), before, true))) return null;
+            if (before == null || !job.handler().equals(resolve(job.context(), before, true))) {
+                CardThawTrace.report(job.attempt(), "target", "changed_before_enable");
+                return null;
+            }
             ConfigStore config = new ConfigStore(job.context());
             ThawEngine.Mode mode = config.mode();
             if (!enable.run(job.context(), job.targetPackage(), mode, () -> {
                 LaunchPlanner.Plan current = currentPlan(job);
                 return current != null && mode == config.mode() && job.handler().equals(resolve(job.context(), current, true));
-            })) return null;
+            }, job.attempt())) return null;
             LaunchPlanner.Plan after = currentPlan(job);
-            if (after == null || !job.handler().equals(resolve(job.context(), after, false))) return null;
+            boolean ready = after != null && job.handler().equals(resolve(job.context(), after, false));
+            CardThawTrace.reportState(job.attempt(), "target", ready ? "ready" : "changed_after_enable",
+                    job.context(), job.targetPackage());
+            if (!ready) return null;
             return new Intent(job.target()).setComponent(job.handler().component())
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-        } catch (RuntimeException unavailable) { return null; }
+        } catch (RuntimeException unavailable) {
+            CardThawTrace.report(job.attempt(), "worker", "error");
+            return null;
+        }
     }
 
     private LaunchPlanner.Plan currentPlan(Job job) {

@@ -47,6 +47,8 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
     var browserPackage by remember { mutableStateOf(BrowserStore(context).selectedPackage()) }
     var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
     var linkProbe by remember { mutableStateOf(controller.scopeLinkProbeEnabled()) }
+    var appPolicies by remember { mutableStateOf(controller.getAppPolicies()) }
+    val hasProbeOverride = remember(appPolicies) { appPolicies.packages().any { appPolicies.get(it).linkProbe() == true } }
     var channels by remember { mutableStateOf(controller.recognitionChannels()) }
     var screenshot by remember { mutableStateOf(controller.scopeCaptureEnabled()) }
     var lens by remember { mutableStateOf(initialState.lensEnabled) }
@@ -58,8 +60,11 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
     var left by rememberSaveable { mutableStateOf(initial.left) }
     var right by rememberSaveable { mutableStateOf(initial.right) }
     var onlySelected by rememberSaveable { mutableStateOf(initial.shareOnlySelected) }
-    var recognitionDelay by rememberSaveable { mutableIntStateOf(initial.recognitionDelayMillis) }
-    var dragDelay by rememberSaveable { mutableIntStateOf(initial.dragDelayMillis) }
+    var customRecognition by rememberSaveable { mutableIntStateOf(initial.recognitionDelayMillis) }
+    var customDrag by rememberSaveable { mutableIntStateOf(initial.dragDelayMillis) }
+    var preset by rememberSaveable { mutableStateOf(TimingPreset.forDelays(customRecognition, customDrag)) }
+    val recognitionDelay = preset.recognition ?: customRecognition
+    val dragDelay = preset.drag ?: customDrag
     var selected by rememberSaveable { mutableStateOf(ArrayList(initial.shareTargets)) }
     var query by rememberSaveable { mutableStateOf("") }
     var dialog by rememberSaveable { mutableStateOf<String?>(null) }
@@ -80,6 +85,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         val refreshAfterSave = Runnable {
             linkProbe = controller.scopeLinkProbeEnabled()
+            appPolicies = controller.getAppPolicies()
             channels = controller.recognitionChannels()
             screenshot = controller.scopeCaptureEnabled()
             val current = controller.snapshot()
@@ -135,7 +141,9 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
         linkProbe = controller.scopeLinkProbeEnabled()
         up = persisted.up; down = persisted.down; left = persisted.left; right = persisted.right
         onlySelected = persisted.shareOnlySelected
-        recognitionDelay = persisted.recognitionDelayMillis; dragDelay = persisted.dragDelayMillis
+        customRecognition = persisted.recognitionDelayMillis
+        customDrag = persisted.dragDelayMillis
+        preset = TimingPreset.forDelays(customRecognition, customDrag)
         selected = ArrayList(persisted.shareTargets)
         query = ""; error = ""; choosingDirection = null; dialog = null
     }
@@ -176,7 +184,11 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                     }, onClick = { dialog = "translation" }, modifier = Modifier.testTag("drag.group.translation"))
                     ArrowPreference(title = "默认浏览器", summary = if (browserPackage.isEmpty()) "沿用系统默认与原浏览器选择" else browserPackage,
                         onClick = { dialog = "browser" }, modifier = Modifier.testTag("drag.group.browser"))
-                    ArrowPreference(title = "补点取链", summary = if (linkProbe) "已允许不可见点击 · 会操作来源内容" else "已禁止不可见点击",
+                    ArrowPreference(title = "补点取链", summary = when {
+                        linkProbe -> "全局允许不可见点击 · 会操作来源内容"
+                        hasProbeOverride -> "全局关闭 · 部分应用单独开启"
+                        else -> "已禁止不可见点击"
+                    },
                         onClick = { dialog = "probe" }, modifier = Modifier.testTag("drag.group.probe"))
                     ArrowPreference(title = "长按与拖动", summary = if (enabled) "草稿已开启 · 计时、方向与分享" else "草稿已关闭 · 点击配置",
                         onClick = { dialog = "gesture" }, modifier = Modifier.testTag("drag.group.gesture"))
@@ -250,8 +262,18 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                             "timing" -> {
                                 item { QuietText("系统长按触发后先等待识别延迟，再等待拖动延迟；阶段从按下时刻累计。提前松手留给系统长按菜单。识别延迟也作用于普通长按取链，关闭拖动后仍生效；拖动延迟只在拖动开启时使用。",
                                     Modifier.testTag("drag.recognition_hint")) }
-                                item { StageDelayPreference("识别延迟", "recognitionDelay", recognitionDelay) { recognitionDelay = it } }
-                                item { StageDelayPreference("拖动延迟", "dragDelay", dragDelay) { dragDelay = it } }
+                                item { TimingPresets("drag", preset) { preset = it } }
+                                item { TimingEstimate("drag", recognitionDelay, dragDelay, enabled) }
+                                item { StageDelayPreference("识别延迟", "drag.recognitionDelay", recognitionDelay) {
+                                    customRecognition = it
+                                    customDrag = dragDelay
+                                    preset = TimingPreset.CUSTOM
+                                } }
+                                item { StageDelayPreference("拖动延迟", "drag.dragDelay", dragDelay) {
+                                    customRecognition = recognitionDelay
+                                    customDrag = it
+                                    preset = TimingPreset.CUSTOM
+                                } }
                             }
                             "directions" -> {
                                 items(DragSettings.DIRECTIONS.toList(), key = { it }) { itemDirection ->
@@ -328,13 +350,13 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                                 }
                             }
                             "probe" -> {
-                                item { QuietText("切换立即保存。补点会操作来源页面；只观察无点击识别能力时请关闭。") }
+                                item { QuietText("切换立即保存。补点会操作来源页面。单独设置的应用以“应用”页的分应用策略为准。") }
                                 item {
                                     SwitchPreference(linkProbe, { value -> changeRecognition { controller.setScopeLinkProbeEnabled(value) } }, title = "不可见点击取链",
                                         summary = if (linkProbe) "缺少链接时，松手后补点最初按下位置" else "关闭补点，保留已有链接与图片识别",
                                         modifier = Modifier.testTag("drag.link_probe").semantics { toggleableState = if (linkProbe) ToggleableState.On else ToggleableState.Off })
                                 }
-                                if (linkProbe) {
+                                if (linkProbe || hasProbeOverride) {
                                     item { QuietText("同时作用于长按识别与长按拖动；仅对会打开链接的内容使用，原位置的按钮也可能响应补点。系统长按补点使用应用名单，不依赖下方聊天卡片适配。", Modifier.testTag("drag.link_probe_hint")) }
                                     item { SwitchPreference(chatCards, { value -> changeRecognition { controller.setCaptureEnabled(value) } },
                                         title = "微信 / QQ 原生卡片补点适配", summary = if (moduleEnabled && enhancement) "允许传送门原生卡片识别链路请求补点；不控制系统长按截图"
@@ -360,14 +382,57 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
     }
 }
 
-@Composable private fun StageDelayPreference(title: String, tag: String, value: Int, onChange: (Int) -> Unit) {
+internal enum class TimingPreset(val label: String, val recognition: Int?, val drag: Int?) {
+    FAST("快速", 500, 500),
+    STANDARD("标准", DragSettings.DEFAULT_RECOGNITION_DELAY, DragSettings.DEFAULT_DRAG_DELAY),
+    CUSTOM("自定义", null, null);
+
+    companion object {
+        fun forDelays(recognition: Int?, drag: Int?) = entries.firstOrNull {
+            it.recognition == recognition && it.drag == drag
+        } ?: CUSTOM
+    }
+}
+
+@Composable internal fun ChoiceButtons(tag: String, choices: List<Pair<String, String>>, current: String, select: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for ((id, label) in choices) {
+            val button = Modifier.weight(1f).testTag("$tag.$id").semantics { selected = id == current }
+            if (id == current) TextButton(label, { select(id) }, button, colors = ButtonDefaults.textButtonColorsPrimary())
+            else TextButton(label, { select(id) }, button)
+        }
+    }
+}
+
+@Composable internal fun TimingPresets(tag: String, preset: TimingPreset?, select: (TimingPreset) -> Unit) {
+    ChoiceButtons("$tag.preset", TimingPreset.entries.map { it.name.lowercase() to it.label }, preset?.name?.lowercase().orEmpty()) {
+        select(TimingPreset.valueOf(it.uppercase()))
+    }
+}
+
+@Composable internal fun TimingEstimate(tag: String, recognition: Int, drag: Int, enabled: Boolean) {
+    val context = LocalContext.current
+    val timeout = remember(context) {
+        try {
+            android.provider.Settings.System.getInt(context.contentResolver, "support_long_press_time_out",
+                android.view.ViewConfiguration.getLongPressTimeout() + 50)
+        } catch (_: SecurityException) { null }
+    }
+    val estimate = if (timeout != null && timeout in 100..5000) {
+        val times = io.github.yudigaga.taplusbridge.drag.LongPressStageSchedule.fromDown(0L, timeout.toLong(), recognition, drag)
+        "预计按下后 ${times.recognitionAt()} 毫秒识别，${times.dragAt()} 毫秒可拖动"
+    } else "预计系统长按生效后 $recognition 毫秒识别，${recognition + drag} 毫秒可拖动"
+    QuietText(estimate + if (enabled) "" else "（拖动已关闭）", Modifier.testTag("$tag.estimate"))
+}
+
+@Composable internal fun StageDelayPreference(title: String, tag: String, value: Int, onChange: (Int) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         QuietText(title, Modifier.padding(horizontal = 16.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            TextButton("减少", { onChange((value - 50).coerceAtLeast(DragSettings.MIN_STAGE_DELAY)) }, Modifier.testTag("drag.$tag.down"),
+            TextButton("减少", { onChange((value - 50).coerceAtLeast(DragSettings.MIN_STAGE_DELAY)) }, Modifier.testTag("$tag.down"),
                 enabled = value > DragSettings.MIN_STAGE_DELAY)
-            Text("$value 毫秒", Modifier.weight(1f).testTag("drag.$tag.value"), textAlign = TextAlign.Center)
-            TextButton("增加", { onChange((value + 50).coerceAtMost(DragSettings.MAX_STAGE_DELAY)) }, Modifier.testTag("drag.$tag.up"),
+            Text("$value 毫秒", Modifier.weight(1f).testTag("$tag.value"), textAlign = TextAlign.Center)
+            TextButton("增加", { onChange((value + 50).coerceAtMost(DragSettings.MAX_STAGE_DELAY)) }, Modifier.testTag("$tag.up"),
                 enabled = value < DragSettings.MAX_STAGE_DELAY)
         }
     }

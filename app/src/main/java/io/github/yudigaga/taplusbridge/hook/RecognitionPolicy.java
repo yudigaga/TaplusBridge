@@ -30,16 +30,31 @@ final class RecognitionPolicy {
     }
 
     static RecognitionChannels read(Context context) {
-        return current(context).channels();
+        return read(context, null);
+    }
+
+    static RecognitionChannels read(Context context, String source) {
+        return current(context, source).channels();
     }
 
     static State current(Context context) {
+        return current(context, null);
+    }
+
+    static Bundle request(String source) {
+        if (source == null) return Bundle.EMPTY;
+        Bundle request = new Bundle();
+        request.putString("source", source);
+        return request;
+    }
+
+    static State current(Context context, String source) {
         if (context == null) return unavailable("context_unavailable", 0);
         long readMillis = 0;
         try {
             Bundle result;
             long callBegan = SystemClock.elapsedRealtime();
-            try { result = BridgeTransport.call(context, RecognitionChannels.KEY, Bundle.EMPTY); }
+            try { result = BridgeTransport.call(context, RecognitionChannels.KEY, request(source)); }
             finally { readMillis = Math.max(0, SystemClock.elapsedRealtime() - callBegan); }
             // Field validation and channel parsing happen after the synchronous call timer has stopped.
             if (result == null || !result.getBoolean("active")
@@ -96,10 +111,16 @@ final class RecognitionPolicy {
         return accepted == null ? "" : accepted;
     }
 
-    /** Retain pick identity and geometry while removing native text before the stock consumer reads it. */
-    static void filterText(Object result, RecognitionChannels channels) throws ReflectiveOperationException {
-        if (result == null || channels.enabled(Channel.NATIVE) || marked(result, "taplus_drag")) return;
+    /** Filter native text and report whether the host has text with which to start presentation. */
+    static boolean filterText(Object result, RecognitionChannels channels) throws ReflectiveOperationException {
+        if (result == null || channels.enabled(Channel.NATIVE) || marked(result, "taplus_drag")) return false;
         String text = nativeText(result, channels);
+        // Start the host view for an Assist-only address without giving the text recognizers a label to process.
+        if ((text == null || text.isBlank()) && channels.enabled(Channel.ASSIST)
+                && !channels.enabled(Channel.SEGMENT) && !channels.enabled(Channel.SERVER)
+                && ScopeStructuredEvidence.hasLinks(result)) {
+            text = ScopeStructuredEvidence.LINK_ONLY_LABEL;
+        }
         Object raw = result.getClass().getMethod("getParams", String.class).invoke(result, "text_pick");
         Object original = raw instanceof Map<?, ?> map ? map.get("pick_mode") : null;
         Bundle filtered = new Bundle();
@@ -112,10 +133,11 @@ final class RecognitionPolicy {
         }
         result.getClass().getMethod("addContent", String.class, String.class, Object.class)
                 .invoke(result, "text_pick", "pick_mode", filtered);
+        return text != null && !text.isBlank();
     }
 
-    static void filterText(Object result, State policy) throws ReflectiveOperationException {
-        if (policy.disabled(Channel.NATIVE)) filterText(result, policy.channels());
+    static boolean filterText(Object result, State policy) throws ReflectiveOperationException {
+        return policy.disabled(Channel.NATIVE) && filterText(result, policy.channels());
     }
 
     static String boundedText(String text) {

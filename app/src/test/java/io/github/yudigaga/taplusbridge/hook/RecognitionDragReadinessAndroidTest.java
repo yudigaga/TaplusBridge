@@ -90,6 +90,16 @@ public final class RecognitionDragReadinessAndroidTest {
         assertTrue(snapshot.waiting());
     }
 
+    @Test public void currentStructuredCardAlreadyHasALinkEvenWithoutVisibleAddressText() throws Exception {
+        String[] links = {URL + "?ref=A%2FB"};
+        assertTrue(ScopeStructuredEvidence.deliver(result, links, () ->
+                enhancer.replaceStructuredPreview(ScopeStructuredEvidence.take(result))));
+        assertFalse(hooks.nativeUrlAvailable(service, new Object()));
+        assertTrue(hooks.nativeUrlAvailable(service, result));
+        enhancer.clear();
+        assertFalse(hooks.nativeUrlAvailable(service, result));
+    }
+
     @Test public void anotherServiceResultEpochOrInactivePickCannotBorrowCapturedLinks() throws Exception {
         enhancer.captureText(URL, "assist");
         assertNull(hooks.dragSnapshot(new Object(), result, EPOCH));

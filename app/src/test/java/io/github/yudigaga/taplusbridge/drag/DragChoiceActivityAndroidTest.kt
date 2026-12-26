@@ -109,6 +109,19 @@ class DragChoiceActivityAndroidTest {
         assertTrue(activity.isFinishing)
     }
 
+    @Test fun selectedCleanupUsesTheSavedBrowserWithoutAnExtraAddressPrompt() {
+        val url = "https://article.example/read/123?spm=1&keep=%2B#end"
+        val cleaned = "https://article.example/read/123?keep=%2B#end"
+        config.setQueryCleanup(io.github.yudigaga.taplusbridge.config.QueryCleanup.fromEditor(true, "article.example spm"))
+        val pkg = "com.example.firstbrowser"
+        configureBrowserChoices(cleaned, listOf(pkg))
+        context.getSharedPreferences("taplus_bridge_browser", Context.MODE_PRIVATE).edit().putString("selected_package", pkg).commit()
+        val activity = show(result("browser", "", "", listOf(url)))
+        assertEquals(cleaned, Shadows.shadowOf(activity).nextStartedActivity.dataString)
+        assertNull(Shadows.shadowOf(activity).nextStartedActivity)
+        assertTrue(activity.isFinishing)
+    }
+
     @Test fun savedBrowserOpensTheRecognizedUrlWithoutAskingAgain() {
         val url = "https://article.example/read/123"
         val targets = listOf("com.example.firstbrowser", "com.example.secondbrowser")

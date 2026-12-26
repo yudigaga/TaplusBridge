@@ -16,6 +16,7 @@ import io.github.libxposed.api.XposedModule;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
+import io.github.yudigaga.taplusbridge.recognition.RecognitionReport;
 import io.github.yudigaga.taplusbridge.runtime.BridgeTransport;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
 import java.lang.reflect.Field;
@@ -57,6 +58,7 @@ final class HostClipboardLinks {
         final Object service;
         final String text, identity;
         final long generation;
+        final long began = SystemClock.elapsedRealtime();
         Object view;
         List<?> server = List.of(), displayed;
         Session(Object service, String text, String identity, long generation) {
@@ -152,6 +154,12 @@ final class HostClipboardLinks {
         if (!validPolicy(current()) || session != selected || !Objects.equals(selected.text, host.content())) return;
         host.replace(view, merged);
         selected.displayed = new ArrayList<>(originals);
+        int count = enhancer.previewCount();
+        if (context != null && selected.service instanceof Context serviceContext) {
+            RecognitionReport.send(serviceContext.getApplicationContext(), "recognition_status",
+                    RecognitionReport.event(selected.began, RecognitionReport.CLIPBOARD, count, count == 0
+                            ? RecognitionReport.NO_SELECTION : merged.isEmpty() ? RecognitionReport.UNMATCHED : RecognitionReport.CARDS));
+        }
         enhancer.diagnostic("publish_local", "published", null, originals.size(), merged.size(), null, null);
     }
     private void clear() {

@@ -108,8 +108,9 @@ public final class AssistContentExtractorAndroidTest {
         Node root = node(0, 60, 400, 740, "unrelated root summary");
         root.children.add(node(0, 0, 300, 100, "content below the physical point"));
         var windows = List.of(new AssistContentExtractor.Window(30, 70, 400, 800, root));
-        assertEquals(SystemAssistContent.Result.EMPTY,
-                AssistContentExtractor.extract(windows, 0, 0, 500, 1000, 80, 100));
+        var selection = AssistContentExtractor.inspect(windows, 0, 0, 500, 1000, 80, 100);
+        assertEquals(SystemAssistContent.Result.EMPTY, selection.result());
+        assertEquals(AssistContentExtractor.EmptyReason.WINDOW_UNAVAILABLE, selection.emptyReason());
     }
 
     @Test public void twoContainingAssistWindowsAreAmbiguousEvenWhenOneExactlyMatchesTheFrame() {
@@ -164,6 +165,63 @@ public final class AssistContentExtractorAndroidTest {
         root.children.add(node(0, 400, 400, 80, "unrelated row"));
         assertEquals("title\nbody", read(root, WINDOW_X + 5, WINDOW_Y + 110).text());
         assertEquals("", read(root, WINDOW_X + 5, WINDOW_Y + 700).text());
+    }
+
+    @Test public void anEmptySelectedCardCannotBorrowShortLinksFromItsSiblings() {
+        String visible = "https://s.example/aA?x=%2F";
+        String structured = "https://s.example/bB?x=%2B";
+        Node root = node(0, 0, 400, 800, null);
+        Node group = node(20, 100, 360, 150, null);
+        Node emptyCard = node(0, 0, 100, 110, null);
+        Node visibleCard = node(120, 0, 110, 110, visible);
+        Node structuredCard = node(240, 0, 110, 110, "link card");
+        structuredCard.hrefs = List.of(structured);
+        group.children.addAll(List.of(emptyCard, visibleCard, structuredCard));
+        root.children.add(group);
+
+        int y = WINDOW_Y + 120;
+        assertEquals(List.of(visible), read(root, WINDOW_X + 150, y).links());
+        assertEquals(List.of(structured), read(root, WINDOW_X + 270, y).links());
+        var empty = inspect(root, WINDOW_X + 35, y);
+        assertEquals(SystemAssistContent.Result.EMPTY, empty.result());
+        assertEquals(AssistContentExtractor.EmptyReason.NO_USABLE_SELECTION, empty.emptyReason());
+    }
+
+    @Test public void aGapBetweenCardsCannotBorrowAnAddressFromTheirSharedContainer() {
+        String firstUrl = "https://s.example/first?x=%2F";
+        String secondUrl = "https://s.example/second?x=%2B";
+        Node root = node(0, 0, 400, 800, null);
+        Node group = node(20, 100, 320, 150, null);
+        Node first = node(0, 0, 110, 110, firstUrl);
+        Node second = node(170, 0, 110, 110, "second card");
+        group.children.addAll(List.of(first, second));
+        root.children.add(group);
+
+        int gapX = WINDOW_X + 155, y = WINDOW_Y + 120;
+        second.hrefs = List.of(secondUrl);
+        var gap = inspect(root, gapX, y);
+        assertEquals(SystemAssistContent.Result.EMPTY, gap.result());
+        assertEquals(AssistContentExtractor.EmptyReason.PADDING_LINK_SUPPRESSED, gap.emptyReason());
+        second.hrefs = List.of(firstUrl);
+        assertEquals(List.of(), read(root, gapX, y).links());
+        second.hrefs = List.of();
+        assertEquals(List.of(), read(root, gapX, y).links());
+    }
+
+    @Test public void paddingInsideAnExplicitlyLinkedCardKeepsItsOwnAddress() {
+        String url = "https://s.example/selected?x=%2F";
+        Node root = node(0, 0, 400, 800, null);
+        Node group = node(20, 100, 320, 150, null);
+        Node card = node(0, 0, 140, 110, null);
+        card.hrefs = List.of(url);
+        card.children.add(node(30, 30, 100, 40, "card title"));
+        group.children.addAll(List.of(card, node(170, 0, 110, 110, "https://s.example/neighbor")));
+        root.children.add(group);
+
+        var selection = inspect(root, WINDOW_X + 25, WINDOW_Y + 125);
+        assertEquals(List.of(url), selection.result().structuredLinks());
+        assertEquals(List.of(url), selection.result().links());
+        assertNull(selection.emptyReason());
     }
 
     @Test public void clippedScrolledCardPaddingCannotMoveOffscreenTextOrHrefIntoTheViewport() {
@@ -277,6 +335,66 @@ public final class AssistContentExtractorAndroidTest {
         assertEquals(List.of("https://release.example/project/releases"), listed.links());
     }
 
+    @Test public void insetScrolledChatSelectsOnlyTheTouchedVisibleLinkAndKeepsQuery() {
+        Node root = node(0, 0, 400, 800, null);
+        Node scroll = node(0, 100, 400, 500, null);
+        scroll.scrollY = 120;
+        String own = "https://example.test/path?q=hello%20world&x=1";
+        Node message = node(0, 120, 400, 60, null);
+        message.children.add(linkLabel(20, 10, own));
+        Node gap = node(0, 195, 400, 45, null);
+        Node neighbor = node(0, 265, 400, 60, null);
+        neighbor.children.add(linkLabel(20, 10, "https://other.example/other"));
+        scroll.children.add(message);
+        scroll.children.add(gap);
+        scroll.children.add(neighbor);
+        root.children.add(scroll);
+        var windows = List.of(new AssistContentExtractor.Window(30, 70, 400, 800, root));
+        assertEquals(List.of(own), AssistContentExtractor.extract(windows, 0, 0, 500, 1000, 80, 185).links());
+        assertEquals(List.of(), AssistContentExtractor.extract(windows, 0, 0, 500, 1000, 80, 260).links());
+        assertEquals(List.of(), AssistContentExtractor.extract(windows, 0, 0, 500, 1000, 80, 240).links());
+    }
+
+    @Test public void directVisualLinkWinsInsideCompactFeedPostBodyAndScrolledReply() {
+        String address = "https://short.example/Post?ref=Ab%2FC&n=2";
+        for (int height : List.of(160, 600)) {
+            for (String caption : new String[]{null, "post preview"}) {
+                Node root = node(0, 0, 400, 800, null);
+                Node list = node(0, 60, 400, 720, null);
+                list.scrollY = 230;
+                Node row = node(0, 270, 380, height, caption);
+                Node link = node(20, 10, 180, 30, address);
+                link.shift = new AssistContentExtractor.Translation(0, 70);
+                row.children.add(link);
+                row.children.add(node(20, 120, 200, 30, "https://unrelated.example/quoted"));
+                list.children.add(row);
+                root.children.add(list);
+                assertEquals(List.of(address), read(root, WINDOW_X + 75, WINDOW_Y + 195).links());
+                assertTrue(read(root, WINDOW_X + 75, WINDOW_Y + 120).links().isEmpty());
+                assertTrue(read(root, WINDOW_X + 75, WINDOW_Y + 215).links().isEmpty());
+            }
+        }
+    }
+
+    @Test public void partiallyTranslatedLeafRequiresTheVisualPointAndItsOwnSafeAddress() {
+        Node root = node(0, 0, 400, 800, null);
+        Node card = node(0, 100, 380, 160, null);
+        Node message = node(15, 20, 320, 80, "https://own.example/selected?key=%2B");
+        message.shift = new AssistContentExtractor.Translation(0, 18);
+        card.children.add(message);
+        root.children.add(card);
+        assertEquals(List.of(message.text.toString()), read(root, WINDOW_X + 45, WINDOW_Y + 160).links());
+        assertTrue(read(root, WINDOW_X + 45, WINDOW_Y + 125).links().isEmpty());
+        message.editable = true;
+        assertTrue(read(root, WINDOW_X + 45, WINDOW_Y + 160).links().isEmpty());
+        message.editable = false;
+        message.blocked = true;
+        assertTrue(read(root, WINDOW_X + 45, WINDOW_Y + 160).links().isEmpty());
+        message.blocked = false;
+        card.children.add(0, node(15, 20, 320, 80, "https://unrelated.example/covered"));
+        assertTrue(read(root, WINDOW_X + 45, WINDOW_Y + 160).links().isEmpty());
+    }
+
     private static Node linkLabel(int left, int top, String destination) {
         SpannableString text = new SpannableString("查看链接");
         text.setSpan(new URLSpan(destination), 0, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -377,7 +495,11 @@ public final class AssistContentExtractorAndroidTest {
     }
 
     private static SystemAssistContent.Result read(Node root, float rawX, float rawY) {
-        return AssistContentExtractor.extract(List.of(new AssistContentExtractor.Window(WINDOW_X, WINDOW_Y, 400, 800, root)),
+        return inspect(root, rawX, rawY).result();
+    }
+
+    private static AssistContentExtractor.Extraction inspect(Node root, float rawX, float rawY) {
+        return AssistContentExtractor.inspect(List.of(new AssistContentExtractor.Window(WINDOW_X, WINDOW_Y, 400, 800, root)),
                 WINDOW_X, WINDOW_Y, 400, 800, rawX, rawY);
     }
 
@@ -392,6 +514,7 @@ public final class AssistContentExtractorAndroidTest {
         final List<Node> children = new ArrayList<>();
         int scrollY, inputType;
         boolean visible = true, blocked, editable;
+        AssistContentExtractor.Translation shift = AssistContentExtractor.Translation.NONE;
         String className = "android.widget.TextView";
         List<String> hrefs = List.of();
         Node(int left, int top, int width, int height, CharSequence text) {
@@ -404,7 +527,9 @@ public final class AssistContentExtractorAndroidTest {
         public int scrollX() { return 0; }
         public int scrollY() { return scrollY; }
         public boolean visible() { return visible; }
-        public boolean blocked() { return blocked; }
+        public boolean blocked() { return blocked || !AssistContentExtractor.Translation.NONE.equals(shift); }
+        public boolean assistBlocked() { return blocked; }
+        public AssistContentExtractor.Translation translation() { return shift; }
         public boolean editable() { return editable; }
         public int inputType() { return inputType; }
         public String className() { return className; }

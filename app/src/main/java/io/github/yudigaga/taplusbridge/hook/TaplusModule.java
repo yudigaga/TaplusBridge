@@ -225,7 +225,12 @@ public final class TaplusModule extends XposedModule {
         extras.putString("url", webUrl);
         extras.putString("source", source);
         boolean cardThaw = !clipboard && HostResultWindowHooks.addThawReceiver(context, extras);
-        Bundle response = BridgeTransport.call(context, BridgeContract.PREPARE, extras);
+        Bundle response;
+        try { response = BridgeTransport.call(context, BridgeContract.PREPARE, extras); }
+        catch (RuntimeException unavailable) {
+            if (cardThaw) HostResultWindowHooks.thawTransportFailed(context);
+            throw unavailable;
+        }
         if (cardThaw && HostResultWindowHooks.takeThawReply(context, response)) return null;
         if (response != null && "browser_unavailable".equals(response.getString("reason"))) {
             HostResultWindowHooks.alreadyReported(context);

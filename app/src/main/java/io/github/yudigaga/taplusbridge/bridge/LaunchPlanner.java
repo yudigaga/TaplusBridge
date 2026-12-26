@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.QueryCleanup;
 import io.github.yudigaga.taplusbridge.rules.LinkRuleEntry;
 import io.github.yudigaga.taplusbridge.capture.IntentObservation;
 import io.github.yudigaga.taplusbridge.recognition.BatchLinks;
@@ -18,6 +19,7 @@ import java.util.Locale;
 import java.nio.charset.StandardCharsets;
 
 public final class LaunchPlanner {
+    public static final String KEEP_ORIGINAL = "keep_original";
     public record Plan(String targetPackage, Intent target, Intent original, String source, String kind) {}
     public record PlanningResult(Plan plan, String reason) {}
     private LaunchPlanner() {}
@@ -28,7 +30,14 @@ public final class LaunchPlanner {
     @SuppressWarnings("deprecation")
     public static PlanningResult planWithReason(Context context, Bundle request) {
         ConfigStore config = new ConfigStore(context);
-        return planWithRules(context,request,config.enabled(),config.nativeEnabled(),config.cloudLinkHandoffEnabled(),null);
+        PlanningResult result = planWithRules(context, request, config.enabled(), config.nativeEnabled(), config.cloudLinkHandoffEnabled(),
+                null, config.queryCleanup());
+        if (result.plan() != null) {
+            String identity = request.getString("choice_identity", request.getString("route_identity"));
+            if (identity != null && !identity.equals(io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot.current(context).identity))
+                return new PlanningResult(null, "configuration_changed");
+        }
+        return result;
     }
     /** Framework-owned configuration path must never open the frozen module's private preferences. */
     public static PlanningResult planWithRules(Context context,Bundle request,boolean enabled,boolean nativeEnabled,
@@ -38,6 +47,11 @@ public final class LaunchPlanner {
     /** Framework callers supply the complete effective switch state without opening private preferences. */
     public static PlanningResult planWithRules(Context context,Bundle request,boolean enabled,boolean nativeEnabled,
                     boolean cloudLinkHandoff,java.util.List<LinkRuleEntry> rules) {
+        return planWithRules(context, request, enabled, nativeEnabled, cloudLinkHandoff, rules, QueryCleanup.disabled());
+    }
+    @SuppressWarnings("deprecation")
+    public static PlanningResult planWithRules(Context context, Bundle request, boolean enabled, boolean nativeEnabled,
+                    boolean cloudLinkHandoff, List<LinkRuleEntry> rules, QueryCleanup cleanup) {
         if (request == null) return new PlanningResult(null, "invalid_request");
         if (!enabled) return new PlanningResult(null, "disabled");
         Intent original = request.getParcelable("original");
@@ -62,7 +76,11 @@ public final class LaunchPlanner {
             String key = io.github.yudigaga.taplusbridge.recognition.RouteLink.ruleKey(url);
             String destination = io.github.yudigaga.taplusbridge.recognition.RouteLink.protocolRule(key)
                     ? key + url.substring(url.indexOf(':') + 1) : url;
-            if (cloudLinkHandoff) destination = CloudLinkHandoff.destination(rule.targetPackage, destination);
+            if (!request.getBoolean(KEEP_ORIGINAL)) {
+                QueryCleanup.Result result = cleanup.forRouting(destination);
+                destination = cloudLinkHandoff && !result.signed()
+                        ? CloudLinkHandoff.destination(rule.targetPackage, result.url()) : result.url();
+            }
             if (safeUri(destination)) {
                 Intent target = new Intent(Intent.ACTION_VIEW, Uri.parse(destination))
                         .setPackage(rule.targetPackage)

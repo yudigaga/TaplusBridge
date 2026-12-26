@@ -25,7 +25,7 @@ public final class RuleSchema {
     }
     public static List<String> normalizeUserHosts(String raw) {
         Set<String> hosts = new LinkedHashSet<>();
-        String value = raw == null ? "" : raw.trim();
+        String value = raw == null ? "" : RouteLink.normalizePastedEd2k(raw.trim());
         // Download names and tracker parameters can contain the editor's list separators.
         String[] items = RouteLink.valid(value) ? new String[]{value} : value.split("[,，;；\\n\\r]+");
         for (String item : items) {
@@ -46,7 +46,7 @@ public final class RuleSchema {
         if ("magnet://".equals(candidate)) return "magnet:";
         if ("ed2k://".equals(candidate)) return "ed2k:";
         if (candidate.startsWith("magnet:") || candidate.startsWith("ed2k:"))
-            return RouteLink.ruleKey(value.trim());
+            return RouteLink.ruleKey(RouteLink.normalizePastedEd2k(value.trim()));
         if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
             try { candidate = new URI(candidate).getHost(); } catch (Exception invalid) { return null; }
         } else {

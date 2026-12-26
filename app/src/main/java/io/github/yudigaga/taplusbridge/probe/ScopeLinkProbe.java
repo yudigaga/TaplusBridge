@@ -75,7 +75,7 @@ public final class ScopeLinkProbe {
                 || gestureElapsed > SystemClock.elapsedRealtime() || !valid(config, snapshot) || !sameConfig(config, snapshot)) {
             log("rejected", "candidate_invalid"); return;
         }
-        long recognitionAt = downUptime + timeoutMillis + config.drag.recognitionDelayMillis;
+        long recognitionAt = downUptime + timeoutMillis + config.recognitionDelayFor(snapshot.source);
         Run run = new Run(snapshot, config, downUptime, gestureElapsed, timeoutMillis,
                 recognitionAt, now + MAX_GESTURE_MILLIS);
         synchronized (lock) { retired.remove(snapshot); active = run; }
@@ -162,7 +162,7 @@ public final class ScopeLinkProbe {
         long releasedAt = physical.releasedElapsedAt();
         if (releasedAt < 0) releasedAt = nowElapsed;
         long recognitionAt = run == null ? releasedAt
-                : run.gestureElapsed + run.threshold + run.config.drag.recognitionDelayMillis;
+                : run.gestureElapsed + run.threshold + run.config.recognitionDelayFor(run.snapshot.source);
         confirm(snapshot, config, recognitionAt, releasedAt, complete);
     }
 
@@ -370,7 +370,7 @@ public final class ScopeLinkProbe {
     }
     private static boolean valid(RuntimeSnapshot config, ScopeCaptureWindow.Snapshot snapshot) {
         return config != null && snapshot != null && config.user == 0 && config.build == BuildConfig.VERSION_CODE
-                && config.enabled && config.scopeLinkProbe && config.sourceScope.managed && config.sourceScope.allows(snapshot.source)
+                && config.enabled && config.linkProbeFor(snapshot.source) && config.sourceScope.managed
                 && snapshot.uid >= 10000 && snapshot.uid < 100000 && snapshot.user == 0 && snapshot.display == 0;
     }
     private void scheduleTimeout(Run run, long delay) {

@@ -55,7 +55,26 @@ object DragMenuUi {
         multiple: Boolean,
         executeLabel: String,
         onExecute: Consumer<BooleanArray>,
-    ) = install(activity, title, summary, labels, multiple, executeLabel, onExecute)
+    ) = install(activity, title, summary, labels, multiple, executeLabel, onExecute = onExecute)
+
+    @JvmStatic fun showLinkSelection(
+        activity: ComponentActivity,
+        summary: String,
+        labels: List<String>,
+        checks: BooleanArray,
+        onExecute: Consumer<BooleanArray>,
+    ) = install(activity, "选择要添加的链接", summary, labels, true, "按规则添加", checks = checks, onExecute = onExecute)
+
+    @JvmStatic fun showWebLinks(
+        activity: ComponentActivity,
+        labels: List<String>,
+        original: Boolean,
+        onOriginalChanged: Consumer<Boolean>?,
+        onSelected: IntConsumer,
+    ) = install(activity, "选择要打开的网页", "选择后立即执行", labels, false, null,
+        original = original, onOriginalChanged = onOriginalChanged) { checked ->
+        onSelected.accept(checked.indexOfFirst { it })
+    }
 
     private fun install(
         activity: ComponentActivity,
@@ -64,6 +83,9 @@ object DragMenuUi {
         labels: List<String>,
         multiple: Boolean,
         executeLabel: String?,
+        checks: BooleanArray? = null,
+        original: Boolean = false,
+        onOriginalChanged: Consumer<Boolean>? = null,
         onExecute: Consumer<BooleanArray>,
     ) {
         activity.setContent {
@@ -74,7 +96,8 @@ object DragMenuUi {
                     containerColor = Color.Transparent,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 ) {
-                    ChoiceDialog(title, summary, labels, multiple, executeLabel, activity::finish, onExecute)
+                    ChoiceDialog(title, summary, labels, multiple, executeLabel, activity::finish, onExecute,
+                        checks, original, onOriginalChanged)
                 }
             }
         }
@@ -89,19 +112,36 @@ object DragMenuUi {
     executeLabel: String?,
     cancel: () -> Unit,
     execute: Consumer<BooleanArray>,
+    checks: BooleanArray?,
+    original: Boolean,
+    onOriginalChanged: Consumer<Boolean>?,
 ) {
-    var checked by remember(labels, multiple, executeLabel) {
-        mutableStateOf(BooleanArray(labels.size) { multiple || (executeLabel != null && it == 0) })
+    var checked by remember(labels, multiple, executeLabel, checks) {
+        mutableStateOf(checks?.copyOf() ?: BooleanArray(labels.size) { multiple || (executeLabel != null && it == 0) })
+    }
+    var keepOriginal by remember(labels) { mutableStateOf(original) }
+    fun update(value: BooleanArray) {
+        if (checks != null) value.copyInto(checks)
+        checked = value
     }
     val maximumHeight = LocalWindowInfo.current.containerDpSize.height * .45f
     OverlayDialog(show = true, title = title, summary = summary, onDismissRequest = cancel) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             SettingsCard {
+                if (onOriginalChanged != null) {
+                    CheckboxPreference(
+                        title = "使用原链接", checked = keepOriginal,
+                        onCheckedChange = { keepOriginal = it; onOriginalChanged.accept(it) },
+                        modifier = Modifier.testTag("drag.menu.original").semantics {
+                            toggleableState = if (keepOriginal) ToggleableState.On else ToggleableState.Off
+                        },
+                    )
+                }
                 if (multiple && labels.size > 1) {
                     CheckboxPreference(
                         title = "全部内容", summary = "已选择 ${checked.count { it }} / ${labels.size} 项",
                         checked = checked.all { it },
-                        onCheckedChange = { value -> checked = BooleanArray(labels.size) { value } },
+                        onCheckedChange = { value -> update(BooleanArray(labels.size) { value }) },
                         modifier = Modifier.testTag("drag.menu.all").semantics {
                             toggleableState = if (checked.all { it }) ToggleableState.On else ToggleableState.Off
                         },
@@ -120,7 +160,7 @@ object DragMenuUi {
                             )
                             multiple -> CheckboxPreference(
                                 title = itemTitle, summary = itemSummary, checked = checked[index],
-                                onCheckedChange = { value -> checked = checked.copyOf().also { it[index] = value } },
+                                onCheckedChange = { value -> update(checked.copyOf().also { it[index] = value }) },
                                 modifier = modifier.semantics {
                                     toggleableState = if (checked[index]) ToggleableState.On else ToggleableState.Off
                                 },

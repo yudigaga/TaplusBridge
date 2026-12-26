@@ -11,6 +11,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.AppPolicies;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
 import java.time.Duration;
@@ -166,6 +167,29 @@ public final class ScopeLinkProbeAndroidTest {
         ScopeCaptureWindow.Snapshot otherLayer = windows.inspect(atms, 0, 50, 200); main.layer = layer;
         confirmDrag(otherLayer, down); drain(); assertNull(completed.get(2));
         confirm(); drain(); assertEquals(URL, completed.get(3)); assertTrue(actions.isEmpty());
+    }
+
+    @Test public void enabledAppUsesItsOwnRecognitionDeadlineWithGlobalProbeOff() {
+        config.setScopeLinkProbeEnabled(false);
+        config.setAppPolicies(AppPolicies.empty().with(SOURCE, new AppPolicies.Overrides(null, true, 500, null)));
+        current.set(RuntimeSnapshot.current(context));
+        arm();
+        ShadowSystemClock.advanceBy(Duration.ofMillis(999));
+        assertFalse(intercept(link(), true));
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1));
+        assertTrue(intercept(link(), true));
+        release(); confirm(); drain();
+        assertEquals(List.of(URL), completed);
+        assertTrue(actions.isEmpty());
+    }
+
+    @Test public void disabledAppDoesNotInterceptOrTapWhenGlobalProbeIsOn() {
+        config.setAppPolicies(AppPolicies.empty().with(SOURCE, new AppPolicies.Overrides(null, false, null, null)));
+        current.set(RuntimeSnapshot.current(context));
+        arm(); hold();
+        assertFalse(intercept(link(), true));
+        confirm(); drain();
+        assertTrue(actions.isEmpty());
     }
 
     @Test public void nativeLongPressUrlIsConsumedBeforeBodyAndDeliveredOnlyAfterConfirmedRelease() {

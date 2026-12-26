@@ -14,8 +14,8 @@ android {
         applicationId 'io.github.yudigaga.taplusbridge'
         minSdk 28
         targetSdk 35
-        versionCode 103
-        versionName '0.15.71'
+        versionCode 114
+        versionName '0.16.2'
     }
     signingConfigs {
         taplusRelease {

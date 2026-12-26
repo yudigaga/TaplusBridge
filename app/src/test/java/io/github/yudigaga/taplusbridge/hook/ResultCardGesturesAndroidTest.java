@@ -6,6 +6,7 @@ import android.app.ActivityOptions;
 import android.content.ComponentName;
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
@@ -41,6 +42,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.LooperMode;
 import static org.junit.Assert.*;
 import org.robolectric.shadow.api.Shadow;
+import org.robolectric.shadows.ShadowActivity;
 import org.robolectric.shadows.ShadowActivityManager;
 import org.robolectric.shadows.ShadowLooper;
 import org.robolectric.shadows.ShadowContentResolver;
@@ -54,6 +56,8 @@ import org.robolectric.util.ReflectionHelpers;
 @Config(sdk = 34, manifest = Config.NONE)
 @LooperMode(LooperMode.Mode.PAUSED)
 public final class ResultCardGesturesAndroidTest {
+    private static final ComponentName READER_ENTRY = new ComponentName("com.example.reader", "com.example.reader.Entry");
+    private static final String FIXTURE_REEL = "https://reader.test/reel?fixture=redacted";
     private final List<String> opens = new ArrayList<>();
     private final AtomicBoolean active = new AtomicBoolean(true);
     private final View.OnClickListener normal = view -> opens.add("normal");
@@ -334,6 +338,8 @@ public final class ResultCardGesturesAndroidTest {
         Object model = new Object();
         List<ResultReceiver> replies = new ArrayList<>();
         List<Bundle> submitted = new ArrayList<>();
+        List<Long> attempts = new ArrayList<>();
+        List<String> diagnostics = new ArrayList<>();
         HostResultWindowHooks.bindCard(card, clicked -> {
             Intent continued = HostResultWindowHooks.continuedTarget(clicked.getContext(), model);
             if (continued != null) {
@@ -343,10 +349,11 @@ public final class ResultCardGesturesAndroidTest {
             }
             Bundle outbound = new Bundle();
             assertTrue(HostResultWindowHooks.addThawReceiver(clicked.getContext(), outbound));
+            attempts.add(outbound.getLong("recognition_card_attempt"));
             replies.add((ResultReceiver) outbound.get("recognition_card_receiver"));
             assertTrue(HostResultWindowHooks.takeThawReply(clicked.getContext(), pendingThaw(component, url)));
             assertNull(HostResultWindowHooks.finalResult(clicked.getContext(), model, null));
-        }, model, settings(false), active::get, ignored -> {});
+        }, model, settings(false), active::get, diagnostics::add);
 
         savePreset(provider, 1540, 2416, 245, 180);
         touch(true, MotionEvent.ACTION_UP);
@@ -360,6 +367,12 @@ public final class ResultCardGesturesAndroidTest {
         Shadow.<ShadowLooper>extract(Looper.getMainLooper()).idle();
         assertEquals(1, submitted.size());
         assertEquals(1, provider.reads);
+        assertTrue(attempts.get(0) > 0);
+        String trace = "card_thaw attempt=" + attempts.get(0);
+        assertEquals(List.of(trace + " stage=prepare outcome=requested", trace + " stage=prepare outcome=pending",
+                trace + " stage=callback outcome=ready", trace + " stage=launch outcome=delegated"),
+                diagnostics.stream().filter(line -> line.startsWith(trace + " ")).toList());
+        assertTrue(diagnostics.stream().noneMatch(line -> line.contains(url)));
         Rect original = submitted.get(0).getParcelable("android:activity.launchBounds");
         assertEquals(new Rect(245, 180, 1785, 2596), original);
 
@@ -368,8 +381,174 @@ public final class ResultCardGesturesAndroidTest {
         Shadow.<ShadowLooper>extract(Looper.getMainLooper()).idle();
         assertEquals(2, submitted.size());
         assertEquals(2, provider.reads);
+        assertNotEquals(attempts.get(0), attempts.get(1));
         Rect latest = submitted.get(1).getParcelable("android:activity.launchBounds");
         assertEquals(new Rect(0, 1388, 720, 3200), latest);
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void timedOutThawDoesNotDelegateALateReply() {
+        Shadow.<ShadowUserManager>extract(activity.get().getSystemService(UserManager.class)).setUserForeground(true);
+        ComponentName component = registerLinkHandler(new ComponentName("com.example.reader", "com.example.reader.Entry"));
+        String url = "https://reader.test/frozen";
+        Object model = new Object();
+        List<Bundle> attempts = new ArrayList<>();
+        List<Intent> targets = new ArrayList<>();
+        List<String> diagnostics = new ArrayList<>();
+        HostResultWindowHooks.bindCard(card, clicked -> {
+            Intent continued = HostResultWindowHooks.continuedTarget(clicked.getContext(), model);
+            if (continued != null) { targets.add(continued); return; }
+            Bundle outbound = new Bundle();
+            assertTrue(HostResultWindowHooks.addThawReceiver(clicked.getContext(), outbound));
+            attempts.add(outbound);
+            assertTrue(HostResultWindowHooks.takeThawReply(clicked.getContext(), pendingThaw(component, url)));
+        }, model, settings(false), active::get, diagnostics::add);
+
+        touch(false, MotionEvent.ACTION_UP);
+        assertEquals(1, attempts.size());
+        Bundle request = attempts.get(0);
+        long attempt = request.getLong("recognition_card_attempt");
+        assertTrue(attempt > 0);
+        ShadowLooper looper = Shadow.extract(Looper.getMainLooper());
+        looper.idleFor(Duration.ofSeconds(23));
+        reply((ResultReceiver) request.get("recognition_card_receiver"), component, url);
+        looper.idle();
+
+        assertTrue(targets.isEmpty());
+        String trace = "card_thaw attempt=" + attempt;
+        assertEquals(List.of(trace + " stage=prepare outcome=requested", trace + " stage=prepare outcome=pending",
+                trace + " stage=callback outcome=timeout"), diagnostics);
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void mismatchedReadyReplyIsDistinguishedFromHostResolutionFailure() {
+        registerLinkHandler(READER_ENTRY);
+        var callback = targetIntent(READER_ENTRY, "https://reader.test/other?fixture=redacted");
+        verifyThawTarget(callback, "continuation_rejected");
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void exactReadyReplyWithNoHostHandlerIsLoggedWithoutLaunching() {
+        var callback = targetIntent(READER_ENTRY, FIXTURE_REEL);
+        assertNull(activity.get().getPackageManager().resolveActivity(callback, PackageManager.MATCH_DEFAULT_ONLY));
+        verifyThawTarget(callback, "host_resolve_missing");
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void hostResolutionExceptionIsDistinguishedWithoutLeakingItsMessage() {
+        AtomicBoolean throwOnResolve = new AtomicBoolean();
+        card = new View(new ContextWrapper(activity.get()) {
+            @Override public PackageManager getPackageManager() {
+                if (throwOnResolve.getAndSet(false)) throw new IllegalStateException("private fixture message " + FIXTURE_REEL);
+                return super.getPackageManager();
+            }
+        });
+        activity.get().setContentView(card);
+        Shadow.<ShadowLooper>extract(Looper.getMainLooper()).idle();
+        card.layout(0, 0, 240, 160);
+        var callback = targetIntent(READER_ENTRY, FIXTURE_REEL);
+        verifyThawTarget(callback, "host_resolve_exception", () -> throwOnResolve.set(true));
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void exactResolvedThawStartsOnlyTheApprovedReelAndComponent() {
+        registerLinkHandler(READER_ENTRY);
+        Intent callback = targetIntent(READER_ENTRY, FIXTURE_REEL)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        var resolved = activity.get().getPackageManager().resolveActivity(callback, PackageManager.MATCH_DEFAULT_ONLY);
+        assertNotNull(resolved);
+        assertEquals(READER_ENTRY.getClassName(), resolved.activityInfo.name);
+        verifyThawTarget(callback, null);
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void componentEnabledByUserSettingAfterThawOpensTheApprovedLink() throws Exception {
+        registerLinkHandler(READER_ENTRY);
+        PackageManager pm = activity.get().getPackageManager();
+        ShadowPackageManager registry = Shadow.extract(pm);
+        registry.addActivityIfNotPresent(READER_ENTRY).enabled = false;
+        String targetPackage = READER_ENTRY.getPackageName();
+        pm.setApplicationEnabledSetting(targetPackage, PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER,
+                PackageManager.DONT_KILL_APP);
+        assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, pm.getApplicationEnabledSetting(targetPackage));
+        Intent callback = targetIntent(READER_ENTRY, FIXTURE_REEL);
+
+        verifyThawTarget(callback, null, () -> {
+            pm.setApplicationEnabledSetting(targetPackage, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP);
+            pm.setComponentEnabledSetting(READER_ENTRY, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP);
+            var resolved = pm.resolveActivity(callback, PackageManager.MATCH_DEFAULT_ONLY);
+            assertNotNull(resolved);
+            assertFalse(resolved.activityInfo.enabled);
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(READER_ENTRY));
+        });
+    }
+
+    @Test @Config(shadows = FrameworkResultReceiverShadow.class)
+    public void componentStillDisabledAfterThawCannotOpenTheApprovedLink() {
+        registerLinkHandler(READER_ENTRY);
+        PackageManager pm = activity.get().getPackageManager();
+        String targetPackage = READER_ENTRY.getPackageName();
+        pm.setApplicationEnabledSetting(targetPackage, PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER,
+                PackageManager.DONT_KILL_APP);
+        assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, pm.getApplicationEnabledSetting(targetPackage));
+        Intent callback = targetIntent(READER_ENTRY, FIXTURE_REEL);
+
+        verifyThawTarget(callback, "host_resolve_missing", () -> {
+            pm.setApplicationEnabledSetting(targetPackage, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP);
+            pm.setComponentEnabledSetting(READER_ENTRY, PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP);
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(READER_ENTRY));
+            assertNull(pm.resolveActivity(callback, PackageManager.MATCH_DEFAULT_ONLY));
+        });
+    }
+
+    private void verifyThawTarget(Intent callback, String expectedFailure) {
+        verifyThawTarget(callback, expectedFailure, () -> {});
+    }
+
+    private void verifyThawTarget(Intent callback, String expectedFailure, Runnable beforeCallback) {
+        Shadow.<ShadowUserManager>extract(activity.get().getSystemService(UserManager.class)).setUserForeground(true);
+        Object model = new Object();
+        List<Bundle> requests = new ArrayList<>();
+        List<String> diagnostics = new ArrayList<>();
+        HostResultWindowHooks.bindCard(card, clicked -> {
+            Intent continued = HostResultWindowHooks.continuedTarget(clicked.getContext(), model);
+            if (continued != null) {
+                activity.get().startActivity(continued);
+                return;
+            }
+            Bundle request = new Bundle();
+            assertTrue(HostResultWindowHooks.addThawReceiver(clicked.getContext(), request));
+            requests.add(request);
+            assertTrue(HostResultWindowHooks.takeThawReply(clicked.getContext(), pendingThaw(READER_ENTRY, FIXTURE_REEL)));
+        }, model, settings(false), active::get, diagnostics::add);
+        touch(false, MotionEvent.ACTION_UP);
+        assertEquals(1, requests.size());
+
+        Bundle reply = new Bundle();
+        reply.putParcelable("target", callback);
+        beforeCallback.run();
+        ((ResultReceiver) requests.get(0).get("recognition_card_receiver")).send(1, reply);
+        Shadow.<ShadowLooper>extract(Looper.getMainLooper()).idle();
+
+        long attempt = requests.get(0).getLong("recognition_card_attempt");
+        String trace = "card_thaw attempt=" + attempt;
+        assertTrue(diagnostics.contains(trace + " stage=callback outcome=ready"));
+        ShadowActivity output = Shadow.extract(activity.get());
+        if (expectedFailure == null) {
+            assertTrue(diagnostics.stream().noneMatch(line -> line.startsWith(trace + " stage=target_check")));
+            Intent launched = output.getNextStartedActivity();
+            assertNotNull(launched);
+            assertTrue(targetIntent(READER_ENTRY, FIXTURE_REEL).filterEquals(launched));
+        } else {
+            assertTrue(diagnostics.toString(), diagnostics.contains(trace + " stage=target_check outcome=" + expectedFailure));
+            assertTrue(diagnostics.contains(trace + " stage=launch outcome=target_unavailable"));
+        }
+        assertNull(output.getNextStartedActivity());
+        assertTrue(diagnostics.stream().noneMatch(line -> line.contains("reader.test") || line.contains("private fixture message")));
     }
 
     private ComponentName registerLinkHandler() {

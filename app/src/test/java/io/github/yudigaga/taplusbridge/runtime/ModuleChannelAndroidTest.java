@@ -79,7 +79,7 @@ public final class ModuleChannelAndroidTest {
     }
     @Test public void newConfigurationDoesNotPublishIndependentRoutingState() throws Exception {
         JSONObject snapshot=new JSONObject(RuntimeSnapshot.from(context));
-        assertEquals(8,snapshot.getInt("schema"));
+        assertEquals(9,snapshot.getInt("schema"));
         for(String key:List.of("independent","native","mode","rules","cloud_link_handoff")) assertFalse(key,snapshot.has(key));
     }
 }

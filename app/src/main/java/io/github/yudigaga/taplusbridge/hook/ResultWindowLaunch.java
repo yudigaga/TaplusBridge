@@ -48,5 +48,6 @@ final class ResultWindowLaunch {
     String requestedBounds() { return bounds == null ? "system_default" : bounds.toShortString(); }
 
     void serialized() { serialized = true; }
+    boolean hasBegun() { return begun; }
     boolean hasSerialized() { return serialized; }
 }

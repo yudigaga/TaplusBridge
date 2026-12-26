@@ -28,7 +28,7 @@ public final class CaptureBroker {
     }
     private static Bundle arm(Context context, String source, boolean probe) {
         if (!new ConfigStore(context).enabled() || !new ConfigStore(context).captureEnabled()
-                || (probe && (!new ConfigStore(context).recognitionEnabled() || !new ConfigStore(context).scopeLinkProbeEnabled()))
+                || (probe && (!new ConfigStore(context).recognitionEnabled() || !new ConfigStore(context).linkProbeFor(source)))
                 || !CaptureLease.allowedSource(source)) return failure("unavailable");
         int user = Process.myUid() / 100000;
         try {
@@ -55,7 +55,7 @@ public final class CaptureBroker {
             long age = SystemClock.elapsedRealtime() - p.getLong("issued", -10000);
             if (!validNonce(nonce) || !nonce.equals(p.getString("nonce", ""))
                     || !"pending".equals(p.getString("state", "")) || age < 0 || age >= 2500
-                    || (p.getBoolean("probe", false) && (!new ConfigStore(context).scopeLinkProbeEnabled()
+                    || (p.getBoolean("probe", false) && (!new ConfigStore(context).linkProbeFor(p.getString("source", ""))
                             || !new ConfigStore(context).recognitionEnabled()))
                     || !new ConfigStore(context).captureEnabled() || !new ConfigStore(context).enabled()) return Bundle.EMPTY;
             int user = p.getInt("user", -1), uid = p.getInt("source_uid", -1);
@@ -70,11 +70,12 @@ public final class CaptureBroker {
     /** Synthetic input rechecks the live choice and the same armed capability before each step. */
     public static boolean probeValid(Context context, String nonce, int user) {
         ConfigStore config = new ConfigStore(context);
-        if (!config.enabled() || !config.captureEnabled() || !config.recognitionEnabled() || !config.scopeLinkProbeEnabled()) return false;
+        if (!config.enabled() || !config.captureEnabled() || !config.recognitionEnabled()) return false;
         synchronized (LOCK) {
             SharedPreferences p = prefs(context);
             long armed = p.getLong("armed", -1), now = SystemClock.elapsedRealtime();
             return validNonce(nonce) && nonce.equals(p.getString("nonce", "")) && p.getBoolean("probe", false)
+                    && config.linkProbeFor(p.getString("source", ""))
                     && "armed".equals(p.getString("state", "")) && user == Process.myUid() / 100000
                     && user == p.getInt("user", -1) && armed >= 0 && now >= armed
                     && now - armed < CaptureLease.TTL_MILLIS;

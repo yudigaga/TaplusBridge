@@ -4,6 +4,7 @@ import android.app.ActivityOptions;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
@@ -12,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.ResultReceiver;
+import android.os.SystemClock;
 import android.os.UserManager;
 import android.view.Display;
 import android.view.MotionEvent;
@@ -19,6 +21,7 @@ import android.view.View;
 import android.widget.Toast;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
+import io.github.yudigaga.taplusbridge.bridge.CardThawTrace;
 import io.github.yudigaga.taplusbridge.config.ResultWindowSettings;
 import io.github.yudigaga.taplusbridge.runtime.BridgeTransport;
 import java.lang.reflect.Field;
@@ -26,6 +29,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -35,6 +39,7 @@ final class HostResultWindowHooks {
     private static final int FREEFORM = 5;
     private static final int FULLSCREEN = 1;
     private static final ThreadLocal<CardRequest> REQUEST = new ThreadLocal<>();
+    private static final AtomicLong THAW_ATTEMPTS = new AtomicLong(SystemClock.elapsedRealtimeNanos());
     private static CardRequest pending; // Main thread, latest card only.
     private static final String THAW_UNAVAILABLE = "未能确认原目标已解冻，请重新点击识别卡片。";
     private static final String UNAVAILABLE = "此卡片暂不能以系统小窗打开，请使用普通打开手势。";
@@ -58,6 +63,7 @@ final class HostResultWindowHooks {
         ResultWindowSettings.Placement placement;
         ResultWindowLaunch launch;
         CardThawContinuation thaw;
+        long thawAttempt;
         Intent continued;
         boolean insideStart, declined;
 
@@ -254,28 +260,49 @@ final class HostResultWindowHooks {
             parcel.setDataPosition(0);
             extras.putParcelable("recognition_card_receiver", ResultReceiver.CREATOR.createFromParcel(parcel));
         } finally { parcel.recycle(); }
+        if (request.thawAttempt == 0) request.thawAttempt = THAW_ATTEMPTS.incrementAndGet();
+        extras.putLong(CardThawTrace.ATTEMPT, request.thawAttempt);
+        reportThaw(request, "prepare", "requested");
         return true;
+    }
+
+    static void thawTransportFailed(Context context) {
+        CardRequest request = REQUEST.get();
+        if (request != null && request.context == context) reportThaw(request, "prepare", "transport_error");
     }
 
     @SuppressWarnings("deprecation")
     static boolean takeThawReply(Context context, Bundle reply) {
         CardRequest request = REQUEST.get();
-        if (request == null || request.context != context || reply == null) return false;
+        if (request == null || request.context != context) return false;
+        if (reply == null) {
+            reportThaw(request, "prepare", "no_reply");
+            return false;
+        }
         if (reply.getBoolean("card_thaw_pending") && reply.get("card_target") instanceof Intent target) {
+            reportThaw(request, "prepare", "pending");
             request.thaw = new CardThawContinuation(target);
             pending = request;
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
                 if (pending != request) return;
                 pending = null;
+                reportThaw(request, "callback", "timeout");
                 if (request.active.getAsBoolean()) thawUnavailable(context);
             }, 23_000);
             return true;
         }
         if ("card_thaw_unavailable".equals(reply.getString("reason"))) {
+            reportThaw(request, "prepare", "unavailable");
             request.declined = true;
             thawUnavailable(context);
             return true;
         }
+        String reason = reply.getString("reason", "");
+        reportThaw(request, "prepare", reply.get("direct") instanceof Intent ? "direct" : switch (reason) {
+            case "no_match", "source_denied", "recognition_disabled", "invalid_request", "browser_unavailable" ->
+                    reason;
+            default -> "declined";
+        });
         return false;
     }
 
@@ -294,35 +321,80 @@ final class HostResultWindowHooks {
     private static void afterThaw(CardRequest request, int code, Bundle result) {
         if (pending != request || request.thaw == null) return;
         pending = null;
-        if (!request.active.getAsBoolean() || !sameForegroundUser(request.context)) return;
-        Intent target;
-        try {
-            Intent verified = request.thaw.consume(code, result);
-            target = directTarget(request.context, verified);
-        } catch (RuntimeException unavailable) {
-            target = null;
+        if (!request.active.getAsBoolean() || !sameForegroundUser(request.context)) {
+            reportThaw(request, "callback", "inactive");
+            return;
         }
-        if (target == null) { thawUnavailable(request.context); return; }
-        if (request.freeform && !canOpenFreeform(request)) { unavailable(request.context); return; }
+        reportThaw(request, "callback", code == 1 ? "ready" : "not_ready");
+        Intent target = recheckThawTarget(request, code, result);
+        if (target == null) {
+            reportThaw(request, "launch", "target_unavailable");
+            thawUnavailable(request.context);
+            return;
+        }
+        if (request.freeform && !canOpenFreeform(request)) {
+            reportThaw(request, "launch", "window_unavailable");
+            unavailable(request.context);
+            return;
+        }
         request.launch = prepareLaunch(request, target);
-        if (request.launch == null) { unavailable(request.context); return; }
+        if (request.launch == null) {
+            reportThaw(request, "launch", "window_unavailable");
+            unavailable(request.context);
+            return;
+        }
         request.continued = target;
-        runStock(request);
+        try { runStock(request); }
+        finally { reportThaw(request, "launch", request.launch.hasBegun() ? "delegated" : "not_delegated"); }
         if (request.freeform && !request.launch.hasSerialized()) unavailable(request.context);
     }
 
+    private static void reportThaw(CardRequest request, String stage, String outcome) {
+        if (request.thawAttempt > 0) request.diagnostic.accept(CardThawTrace.event(request.thawAttempt, stage, outcome));
+    }
+
+    private static Intent recheckThawTarget(CardRequest request, int code, Bundle result) {
+        Intent verified;
+        try { verified = request.thaw.consume(code, result); }
+        catch (RuntimeException unavailable) { return rejectTarget(request, "continuation_exception"); }
+        if (verified == null) return rejectTarget(request, "continuation_rejected");
+        try { return directTarget(request.context, verified, request); }
+        catch (RuntimeException unavailable) { return rejectTarget(request, "host_resolve_exception"); }
+    }
+
     private static Intent directTarget(Context context, Intent target) {
+        return directTarget(context, target, null);
+    }
+
+    private static Intent directTarget(Context context, Intent target, CardRequest thawRequest) {
         if (target == null || !HostPolicy.supportsHandoffAction(target.getAction())
-                || target.getSelector() != null || target.getClipData() != null) return null;
+                || target.getSelector() != null || target.getClipData() != null)
+            return rejectTarget(thawRequest, "host_intent_rejected");
         PackageManager packages = context.getPackageManager();
         ResolveInfo resolved = packages.resolveActivity(target, PackageManager.MATCH_DEFAULT_ONLY);
-        if (resolved == null || resolved.activityInfo == null || !resolved.activityInfo.enabled
-                || !resolved.activityInfo.exported || resolved.activityInfo.name == null
-                || !HostPolicy.validTarget(resolved.activityInfo.packageName)) return null;
-        ComponentName component = new ComponentName(resolved.activityInfo.packageName, resolved.activityInfo.name);
+        if (resolved == null || resolved.activityInfo == null) return rejectTarget(thawRequest, "host_resolve_missing");
+        ActivityInfo activity = resolved.activityInfo;
+        if (thawRequest == null && !activity.enabled) return null;
+        if (!activity.exported || activity.name == null || !HostPolicy.validTarget(activity.packageName))
+            return rejectTarget(thawRequest, "host_activity_rejected");
+        ComponentName component = new ComponentName(activity.packageName, activity.name);
         if (target.getComponent() == null && !isListedHandler(component,
                 packages.queryIntentActivities(target, PackageManager.MATCH_DEFAULT_ONLY))) return null;
-        return pinTarget(target, component);
+        Intent pinned = pinTarget(target, component);
+        if (pinned == null) return rejectTarget(thawRequest, "host_component_mismatch");
+        if (thawRequest != null) {
+            // ActivityInfo.enabled does not include the user's runtime component override.
+            int state = packages.getComponentEnabledSetting(component);
+            if (state != PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    && (state != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT || !activity.enabled))
+                return rejectTarget(thawRequest, "host_activity_disabled");
+        }
+        return pinned;
+    }
+
+    private static Intent rejectTarget(CardRequest request, String reason) {
+        if (request != null) reportThaw(request, "target_check", reason);
+        return null;
     }
 
     static boolean isListedHandler(ComponentName component, List<ResolveInfo> candidates) {

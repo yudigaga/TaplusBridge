@@ -20,6 +20,7 @@ import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels.Channel;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeClient;
+import io.github.yudigaga.taplusbridge.recognition.RecognitionReport;
 import java.lang.reflect.Method;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -46,6 +47,8 @@ public final class RecognitionHooks {
     private final AtomicBoolean errorReported = new AtomicBoolean();
     private volatile Boolean supportedHost;
     private long epoch;
+    private long reportBegan;
+    private int reportChannels;
     private long scheduledEpoch = -1;
     private DragPick fallbackDeadlinePick;
     private long fallbackRecognitionDeadline;
@@ -93,7 +96,7 @@ public final class RecognitionHooks {
 
     DragSnapshot dragSnapshot(Object service, Object result, long expectedEpoch,
                               java.util.function.Consumer<RecognitionPolicy.State> observePolicy) {
-        RecognitionPolicy.State policy = RecognitionPolicy.current(hostContext());
+        RecognitionPolicy.State policy = RecognitionPolicy.current(hostContext(), safeSource());
         if (observePolicy != null) observePolicy.accept(policy);
         boolean serverEnabled = policy.channels().enabled(Channel.SERVER);
         synchronized (sessionLock) {
@@ -109,7 +112,7 @@ public final class RecognitionHooks {
 
     boolean nativeUrlAvailable(Object service, Object result) {
         synchronized (sessionLock) {
-            return dragPick != null && dragPick.matches(service, result, -1) && !enhancer.capturedLinks().isEmpty();
+            return dragPick != null && dragPick.matches(service, result, -1) && enhancer.hasPreviewLinks();
         }
     }
 
@@ -159,7 +162,7 @@ public final class RecognitionHooks {
         this.module = module;
         this.source = source;
         this.enhancer = enhancer;
-        autoProbe = new AutoProbeReadiness(() -> !enhancer.capturedLinks().isEmpty());
+        autoProbe = new AutoProbeReadiness(enhancer::hasPreviewLinks);
         if (module != null) enhancer.setReporter(message -> module.log(4, TAG, message));
         this.appInstance = appInstance;
         this.publish = publish;
@@ -215,14 +218,12 @@ public final class RecognitionHooks {
                         boolean emptyNativeText = false;
                         try {
                             if (contextSupported(chain.getThisObject())) {
-                                RecognitionPolicy.State policy = RecognitionPolicy.current((Context) chain.getThisObject());
+                                RecognitionPolicy.State policy = RecognitionPolicy.current((Context) chain.getThisObject(), safeSource());
                                 RecognitionChannels channels = policy.channels();
                                 if ("onPickText".equals(name) && policy.disabled(Channel.NATIVE)
                                         && !RecognitionPolicy.marked(chain.getArg(0), "taplus_drag")) {
                                     try {
-                                        RecognitionPolicy.filterText(chain.getArg(0), policy);
-                                        String accepted = RecognitionPolicy.nativeText(chain.getArg(0), channels);
-                                        emptyNativeText = accepted == null || accepted.isBlank();
+                                        emptyNativeText = !RecognitionPolicy.filterText(chain.getArg(0), policy);
                                     } catch (ReflectiveOperationException | RuntimeException unavailable) {
                                         report(unavailable); return null;
                                     }
@@ -234,6 +235,18 @@ public final class RecognitionHooks {
                                 }
                                 captureScopeContent(chain.getArg(0), "onPickImage".equals(name), channels);
                                 rememberProbePick(chain.getArg(0), "onPickImage".equals(name));
+                                List<String> structured = channels.enabled(Channel.ASSIST)
+                                        ? ScopeStructuredEvidence.take(chain.getArg(0)) : java.util.List.of();
+                                enhancer.replaceStructuredPreview(structured);
+                                Map<?, ?> properties = RecognitionPolicy.properties(chain.getArg(0));
+                                synchronized (sessionLock) {
+                                    if (reportBegan == 0) reportBegan = SystemClock.elapsedRealtime();
+                                    if (channels.enabled(Channel.NATIVE) && (!RecognitionPolicy.marked(chain.getArg(0), "taplus_scope_capture")
+                                            || properties.containsKey("taplus_native_text"))) reportChannels |= RecognitionReport.NATIVE;
+                                    if (channels.enabled(Channel.ASSIST) && (!structured.isEmpty()
+                                            || properties.containsKey("taplus_scope_text"))) reportChannels |= RecognitionReport.ASSIST;
+                                    if (properties.containsKey("taplus_scope_link_url")) reportChannels |= RecognitionReport.PROBE;
+                                }
                                 enhancer.capture(chain.getArg(0), channels);
                                 enhancer.diagnostic("onPickImage".equals(name) ? "capture_image" : "capture_catcher",
                                         "captured", null, 0, enhancer.capturedLinks().size(), null, null);
@@ -261,7 +274,7 @@ public final class RecognitionHooks {
                                 ?origins.scoped(origin,chain::proceed):chain.proceed();
                         if (supported) {
                             if ("startPickImageTask".equals(name)) prepareMixedImage(origin);
-                            RecognitionPolicy.State policy = RecognitionPolicy.current(hostContext());
+                            RecognitionPolicy.State policy = RecognitionPolicy.current(hostContext(), safeSource());
                             if (policy.disabled(Channel.SEGMENT) || "startPickImageTask".equals(name) && policy.disabled(Channel.OCR))
                                 completeDisabled(Channel.SEGMENT);
                             recordStatus(hostContext());
@@ -309,7 +322,7 @@ public final class RecognitionHooks {
                     try {
                         Context context = hostContext();
                         if (supported(context) && input != null) {
-                            RecognitionPolicy.State policy = RecognitionPolicy.current(context);
+                            RecognitionPolicy.State policy = RecognitionPolicy.current(context, safeSource());
                             boolean server = policy.channels().enabled(Channel.SERVER);
                             if (policy.disabled(Channel.SERVER)) {
                                 input = new ArrayList<>();
@@ -318,12 +331,15 @@ public final class RecognitionHooks {
                             }
                             if (isActive() && (synthetic.get() || currentOrigin())) {
                                 if (!synthetic.get() && server) synchronized (sessionLock) {
+                                    reportChannels |= RecognitionReport.SERVER;
                                     enhancer.captureRecommendationLinks(input);
                                     input = scopeLinkUrl == null ? input : scopeRecommendations.merge(input, enhancer::isProbeRecommendation);
                                     lastServer = new ArrayList<>(input);
                                 }
-                                replacement = synthetic.get() || recognitionReadyForCurrentPick()
-                                        ? enhancer.merge(context, input, safeSource()) : new ArrayList<>(input);
+                                boolean ready = synthetic.get() || recognitionReadyForCurrentPick();
+                                replacement = ready ? enhancer.merge(context, input, safeSource()) : new ArrayList<>(input);
+                                if (ready && enhancer.hasPreviewLinks()) recordStatus(context,
+                                        replacement.isEmpty() ? RecognitionReport.UNMATCHED : RecognitionReport.CARDS);
                                 enhancer.diagnostic(synthetic.get() ? "publish_local" : "publish_server", "published",
                                         null, input.size(), replacement.size(), null, null);
                             }
@@ -339,7 +355,7 @@ public final class RecognitionHooks {
         module.hook(segment).setId("taplusbridge:recognition-segments")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                     Context context = hostContext();
-                    boolean enabled = !supported(context) || !RecognitionPolicy.current(context).disabled(Channel.SEGMENT);
+                    boolean enabled = !supported(context) || !RecognitionPolicy.current(context, safeSource()).disabled(Channel.SEGMENT);
                     Object result = enabled ? chain.proceed() : chain.proceed(new Object[]{new ArrayList<>(), true});
                     if (supported(context) && isActive() && currentOrigin()) {
                         synchronized(sessionLock) { autoProbe.segmentComplete(epoch); }
@@ -366,7 +382,10 @@ public final class RecognitionHooks {
                         }
                         resetSession();
                         if (preserveRecognition) synchronized (sessionLock) { recognitionOnlyEpoch = epoch; }
-                        if ("pick".equals(name)) enhancer.beginPick();
+                        if ("pick".equals(name)) {
+                            synchronized (sessionLock) { reportBegan = SystemClock.elapsedRealtime(); }
+                            enhancer.beginPick();
+                        }
                     }
                     return chain.proceed();
                 });
@@ -390,7 +409,7 @@ public final class RecognitionHooks {
         module.hook(recognize).setId("taplusbridge:recognition-ocr-origin")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                     Context context = hostContext();
-                    if (supported(context) && RecognitionPolicy.current(context).disabled(Channel.OCR)) {
+                    if (supported(context) && RecognitionPolicy.current(context, safeSource()).disabled(Channel.OCR)) {
                         completeDisabled(Channel.OCR); return null;
                     }
                     if(!isActive() || Looper.myLooper()!=Looper.getMainLooper())return chain.proceed();
@@ -411,7 +430,7 @@ public final class RecognitionHooks {
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                         Object raw = context.get(chain.getThisObject());
                         if (raw instanceof Context owner && supported(owner)
-                                && RecognitionPolicy.current(owner).disabled(Channel.OCR)) return null;
+                                && RecognitionPolicy.current(owner, safeSource()).disabled(Channel.OCR)) return null;
                         return chain.proceed();
                     });
         } catch (ReflectiveOperationException | RuntimeException unavailable) {
@@ -425,13 +444,14 @@ public final class RecognitionHooks {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                     Channel channel = name.startsWith("ocr-") ? Channel.OCR
                             : "segment-result".equals(name) ? Channel.SEGMENT : Channel.SERVER;
-                    Context context = hostContext();
-                    RecognitionPolicy.State policy = supported(context) ? RecognitionPolicy.current(context) : null;
-                    if (policy != null && policy.disabled(channel)) {
-                        completeDisabled(channel); return null;
-                    }
                     if(isActive() && Looper.myLooper()!=Looper.getMainLooper())return null;
                     return origins.callback(chain.getThisObject(),this::isActive,() -> {
+                        // A stale OCR result must not complete the disabled stage of a newer source.
+                        Context context = hostContext();
+                        RecognitionPolicy.State policy = supported(context) ? RecognitionPolicy.current(context, safeSource()) : null;
+                        if (policy != null && policy.disabled(channel)) {
+                            completeDisabled(channel); return null;
+                        }
                         if (isActive() && "ocr-result".equals(name) && policy != null
                                 && policy.channels().enabled(Channel.OCR)) captureCloudOcr(chain.getArg(0));
                         Object result = chain.proceed();
@@ -489,7 +509,7 @@ public final class RecognitionHooks {
                     Channel channel = "processOcrResult".equals(capture.getName()) ? Channel.OCR
                             : "getTextSegmentResponse".equals(capture.getName()) ? Channel.SEGMENT : Channel.SERVER;
                     RecognitionPolicy.State policy = chain.getArg(0) instanceof Context owner && supported(owner)
-                            ? RecognitionPolicy.current(owner) : null;
+                            ? RecognitionPolicy.current(owner, safeSource()) : null;
                     if (policy != null && policy.disabled(channel)) {
                         completeDisabled(channel); return null;
                     }
@@ -513,6 +533,8 @@ public final class RecognitionHooks {
                                     enhancer.capturedLinks().size(), null, null);
                             synchronized(sessionLock) {
                                 capturedEpoch=epoch;
+                                reportChannels |= channel == Channel.OCR ? RecognitionReport.OCR
+                                        : channel == Channel.SEGMENT ? RecognitionReport.SEGMENT : RecognitionReport.SERVER;
                                 if("tryToGetRecommendation".equals(capture.getName()) && text!=null && !text.isEmpty())
                                     recommendation=recommendationGeneration=autoProbe.recommendationStarted(epoch);
                             }
@@ -620,6 +642,8 @@ public final class RecognitionHooks {
         HostProbeAction.cancelActive();
         synchronized (sessionLock) {
             epoch++;
+            reportBegan = 0;
+            reportChannels = 0;
             origins.reset(epoch);
             active = false;
             scheduledEpoch = -1;
@@ -772,6 +796,7 @@ public final class RecognitionHooks {
     }
     public boolean acceptProbeUrl(long expectedEpoch, String expectedSource, String url) {
         if (!currentProbe(expectedEpoch, expectedSource)) return false;
+        synchronized (sessionLock) { reportChannels |= RecognitionReport.PROBE; }
         enhancer.captureProbeUrl(url); recordStatus(hostContext()); schedulePublish(); return true;
     }
 
@@ -789,9 +814,9 @@ public final class RecognitionHooks {
         return hooks != null && hooks.acceptScopeLink(context, service, originals, source, identity, url);
     }
 
-    private boolean currentScopeLinkPolicy(Context context, String identity) {
+    private boolean currentScopeLinkPolicy(Context context, String identity, String expectedSource) {
         if (context == null || identity == null) return false;
-        Bundle policy = RuntimeClient.call(context, "source_scope", Bundle.EMPTY);
+        Bundle policy = RuntimeClient.call(context, "source_scope", RecognitionPolicy.request(expectedSource));
         return policy != null && policy.getBoolean("scope_link_probe_enabled") && identity.equals(policy.getString("identity"));
     }
 
@@ -810,11 +835,12 @@ public final class RecognitionHooks {
                 || !ScopeCapturePayload.validTextUrl(url) || !HostPolicy.validPackage(expectedSource)) return false;
         DragPick selected;
         try {
-            if (!currentScopeLinkPolicy(context, identity)) return false;
+            if (!currentScopeLinkPolicy(context, identity, expectedSource)) return false;
             synchronized (sessionLock) {
                 selected = dragPick;
                 if (!sameScopePick(service, originals, expectedSource) || hostFinished.getBoolean(null)) return false;
                 enhancer.captureProbeUrl(url);
+                reportChannels |= RecognitionReport.PROBE;
                 scopeLinkUrl = url;
             }
         } catch (ReflectiveOperationException | RuntimeException unavailable) { return false; }
@@ -833,7 +859,7 @@ public final class RecognitionHooks {
         final Object nativeResult;
         synchronized (sessionLock) {
             if (!active || epoch == recognitionOnlyEpoch || !probeGeometry || pickService == null || !autoProbe.ready(epoch)
-                    || !enhancer.capturedLinks().isEmpty() || !HostCaptureAction.eligible(safeSource())) return;
+                    || enhancer.hasPreviewLinks() || !HostCaptureAction.eligible(safeSource())) return;
             pickedEpoch = epoch;
             nativeResult = dragPick != null && dragPick.epoch == epoch ? dragPick.result : null;
         }
@@ -865,7 +891,7 @@ public final class RecognitionHooks {
                     }, wait);
                     return;
                 }
-                if (!enhancer.capturedLinks().isEmpty()) return;
+                if (enhancer.hasPreviewLinks()) return;
                 synchronized (sessionLock) {
                     if (!currentProbe(pickedEpoch, origin) || !autoProbe.claim(pickedEpoch)) return;
                 }
@@ -887,7 +913,7 @@ public final class RecognitionHooks {
     private void schedulePublish() {
         final long capturedEpoch;
         synchronized (sessionLock) {
-            if (!active || enhancer.capturedLinks().isEmpty()
+            if (!active || !enhancer.hasPreviewLinks()
                     || scheduledEpoch == epoch) return;
             capturedEpoch = epoch;
             scheduledEpoch = capturedEpoch;
@@ -925,7 +951,6 @@ public final class RecognitionHooks {
             if (!supported(context)) return;
             if (selected != null && !enhancer.capturedLinks().isEmpty())
                 HostDragHooks.offerRecognizedLinks(selected.service(), selected.result(), enhancer.capturedLinks());
-            recordStatus(context);
             synthetic.set(true);
             try { publish.invoke(null, server); }
             catch (ReflectiveOperationException | RuntimeException failure) { report(failure); }
@@ -1017,11 +1042,20 @@ public final class RecognitionHooks {
     }
 
     private void recordStatus(Context context) {
+        recordStatus(context, 0);
+    }
+
+    private void recordStatus(Context context, int stage) {
         if (context == null) return;
+        Bundle counts;
+        synchronized (sessionLock) {
+            if (reportBegan <= 0 || reportChannels == 0) return;
+            int links = enhancer.previewCount();
+            counts = RecognitionReport.event(reportBegan, reportChannels, links,
+                    stage != 0 ? stage : links == 0 ? RecognitionReport.NO_SELECTION : RecognitionReport.CAPTURE);
+        }
         try {
-            Bundle counts = new Bundle();
-            counts.putInt("links", enhancer.capturedLinks().size());
-            io.github.yudigaga.taplusbridge.runtime.BridgeTransport.call(context,"recognition_status",counts);
+            RecognitionReport.send(context.getApplicationContext(), "recognition_status", counts);
         } catch (RuntimeException failure) { report(failure); }
     }
 

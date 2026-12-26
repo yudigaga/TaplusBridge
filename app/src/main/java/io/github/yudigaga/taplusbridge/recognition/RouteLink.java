@@ -15,6 +15,7 @@ import java.util.regex.Pattern;
 /** Validates supplied public links; protocol rules never infer or fetch a download. */
 public final class RouteLink {
     public static final int MAX_LENGTH = 8192;
+    private static final String ED2K_FILE = "ed2k://|file|";
     private static final Pattern BTIH = Pattern.compile("(?i)urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})");
     private static final Pattern BTMH = Pattern.compile("(?i)urn:btmh:1220[0-9a-f]{64}");
     private static final Pattern MD4 = Pattern.compile("(?i)[0-9a-f]{32}");
@@ -99,8 +100,20 @@ public final class RouteLink {
         } catch (IllegalArgumentException | URISyntaxException invalid) { return false; }
     }
 
+    // Pasted Markdown can escape dots in the file name and mark a hard line break after |/.
+    public static String normalizePastedEd2k(String raw) {
+        int start = ED2K_FILE.length();
+        if (!raw.regionMatches(true, 0, ED2K_FILE, 0, start)) return raw;
+        int end = raw.indexOf('|', start);
+        if (end <= start) return raw;
+        String value = raw.endsWith("|/\\") ? raw.substring(0, raw.length() - 1) : raw;
+        String name = value.substring(start, end);
+        String normalized = name.replace("\\.", ".").replace(" ", "%20");
+        return name.equals(normalized) ? value : value.substring(0, start) + normalized + value.substring(end);
+    }
+
     private static boolean validEd2k(String value) {
-        if (!value.regionMatches(true, 0, "ed2k://|file|", 0, 13)) return false;
+        if (!value.regionMatches(true, 0, ED2K_FILE, 0, ED2K_FILE.length())) return false;
         String[] fields = value.split("\\|", -1);
         if (fields.length < 6 || !fields[1].equalsIgnoreCase("file") || !MD4.matcher(fields[4]).matches()) return false;
         try {

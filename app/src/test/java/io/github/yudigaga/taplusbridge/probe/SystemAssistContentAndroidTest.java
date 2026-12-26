@@ -47,6 +47,7 @@ public final class SystemAssistContentAndroidTest {
     private final PhysicalTouchState physical = new PhysicalTouchState();
     private boolean windowValid = true;
     private SystemAssistContent.Result supplied = new SystemAssistContent.Result("real selected text", List.of());
+    private AssistContentExtractor.EmptyReason suppliedReason;
     private int extracted;
     private Runnable duringExtract = () -> {};
     private long down, began;
@@ -74,7 +75,11 @@ public final class SystemAssistContentAndroidTest {
         assist = new SystemAssistContent(new Handler(Looper.getMainLooper()), current::get,
                 picked -> { if (!windowValid) throw new IllegalStateException("capture_window_changed"); },
                 (picked, receiver) -> { replies.add(receiver); return true; },
-                (structure, picked) -> { extracted++; duringExtract.run(); return supplied; },
+                (structure, picked) -> {
+                    extracted++;
+                    duringExtract.run();
+                    return new AssistContentExtractor.Extraction(supplied, suppliedReason);
+                },
                 reader, logs::add, physical);
         down = SystemClock.uptimeMillis(); began = SystemClock.elapsedRealtime();
         physical.event(0, 1, down, down, PhysicalTouchState.DOWN, down);
@@ -128,6 +133,48 @@ public final class SystemAssistContentAndroidTest {
         assertEquals("https://example.com/selected", assist.read(target, config, began).deliveryText());
         assertTrue(logs.contains("assist capture stage=received"));
         assertFalse(logs.contains("assist capture stage=empty"));
+    }
+
+    @Test public void acceptedAssistEvidenceReportsMetadataWithoutTextOrUrls() {
+        String text = "private selection https://example.com/text?marker=private_input";
+        String href = "https://example.org/selected?marker=private_href";
+        supplied = new SystemAssistContent.Result(text, List.of(href));
+        arm(); advance(500); replies.get(0).accept(data(SOURCE, ACTIVITY)); reader.run();
+
+        assertEquals(List.of("recognition pick_evidence source=assist_selection acquired_chars=" + text.length()
+                        + " visible_chars=unknown full_chars=unknown input_url=true structured_url=true"),
+                logs.stream().filter(line -> line.startsWith("recognition pick_evidence ")).toList());
+        assertTrue(logs.stream().noneMatch(line -> line.contains("private selection")
+                || line.contains("https://") || line.contains("private_input") || line.contains("private_href")));
+    }
+
+    @Test public void emptyAssistSelectionReportsOnlyTheFixedReasonAndUnknownEvidenceFields() {
+        supplied = SystemAssistContent.Result.EMPTY;
+        suppliedReason = AssistContentExtractor.EmptyReason.PADDING_LINK_SUPPRESSED;
+        arm(); advance(500); replies.get(0).accept(data(SOURCE, ACTIVITY)); reader.run();
+
+        assertEquals(List.of("recognition pick_evidence source=assist_selection acquired_chars=unknown"
+                        + " visible_chars=unknown full_chars=unknown input_url=unknown structured_url=unknown"
+                        + " empty_reason=padding_link_suppressed"),
+                logs.stream().filter(line -> line.startsWith("recognition pick_evidence ")).toList());
+    }
+
+    @Test public void assistHrefWithoutTextReportsLinkAndUnknownLength() {
+        supplied = new SystemAssistContent.Result("", List.of("https://example.invalid/fixture"));
+        arm(); advance(500); replies.get(0).accept(data(SOURCE, ACTIVITY)); reader.run();
+
+        assertEquals(List.of("recognition pick_evidence source=assist_selection acquired_chars=unknown"
+                        + " visible_chars=unknown full_chars=unknown input_url=true structured_url=true"),
+                logs.stream().filter(line -> line.startsWith("recognition pick_evidence ")).toList());
+    }
+
+    @Test public void missingAssistStructureIsDistinctFromAnEmptySelection() {
+        arm(); advance(500); replies.get(0).accept(new Bundle()); reader.run();
+        assertEquals(0, extracted);
+        assertTrue(logs.contains("assist capture stage=empty"));
+        assertEquals(List.of("recognition pick_evidence source=assist_no_structure acquired_chars=unknown"
+                        + " visible_chars=unknown full_chars=unknown input_url=unknown structured_url=unknown"),
+                logs.stream().filter(line -> line.startsWith("recognition pick_evidence ")).toList());
     }
 
     @Test public void oneMillisecondElapsedConversionDifferenceCoalescesTheSamePhysicalDown() throws Exception {
@@ -206,8 +253,11 @@ public final class SystemAssistContentAndroidTest {
         long next = SystemClock.elapsedRealtime();
         newArm(next);
         advance(500); replies.get(0).accept(data(SOURCE, ACTIVITY));
+        supplied = SystemAssistContent.Result.EMPTY;
+        suppliedReason = AssistContentExtractor.EmptyReason.PADDING_LINK_SUPPRESSED;
         duringExtract = () -> windowValid = false; reader.run();
         assertEquals(SystemAssistContent.Result.EMPTY, assist.read(target, config, next));
+        assertTrue(logs.stream().noneMatch(line -> line.contains("empty_reason=")));
         current.set(null);
         assertFalse(assist.pending(target, config, next));
     }

@@ -26,11 +26,19 @@ public final class LinkChoiceRequests {
     public static final int MAX_LINKS = 64, MAX_CHARS = 128 * 1024;
     private static final long TTL = 30_000;
     private static final Map<String, Entry> ENTRIES = new LinkedHashMap<>();
-    private record Entry(long issued, List<String> links, String source, boolean clipboard, String identity,
+    private record Entry(long issued, List<String> links, String source, boolean clipboard, boolean shared, String identity,
                          ModuleProcessLifecycle.Lease lease) { }
     private LinkChoiceRequests() { }
 
-    public static synchronized Intent prepare(Context context, List<String> supplied, String source, boolean clipboard) {
+    public static Intent prepare(Context context, List<String> supplied, String source, boolean clipboard) {
+        return prepare(context, supplied, source, clipboard, false);
+    }
+
+    static Intent prepareShared(Context context, List<String> links) {
+        return prepare(context, links, null, false, true);
+    }
+
+    private static synchronized Intent prepare(Context context, List<String> supplied, String source, boolean clipboard, boolean shared) {
         try {
             List<String> links = normalize(supplied);
             RuntimeSnapshot current = active(context, source, clipboard);
@@ -43,7 +51,7 @@ public final class LinkChoiceRequests {
             if (ENTRIES.size() >= 16) return null;
             byte[] bytes = new byte[32]; new SecureRandom().nextBytes(bytes);
             String token = Base64.encodeToString(bytes, Base64.NO_WRAP | Base64.NO_PADDING | Base64.URL_SAFE);
-            ENTRIES.put(token, new Entry(now, links, source, clipboard, current.identity, ModuleProcessLifecycle.acquire(TTL)));
+            ENTRIES.put(token, new Entry(now, links, source, clipboard, shared, current.identity, ModuleProcessLifecycle.acquire(TTL)));
             new Handler(Looper.getMainLooper()).postDelayed(() -> remove(token), TTL);
             return new Intent().setComponent(new ComponentName(BridgeContract.APP_PACKAGE,
                     BridgeContract.APP_PACKAGE + ".links.LinkChoiceActivity"))
@@ -58,6 +66,7 @@ public final class LinkChoiceRequests {
         if (!live(entry, SystemClock.elapsedRealtime()) || !isCurrent(context, entry.source, entry.clipboard, entry.identity)) return null;
         Bundle result = new Bundle(); result.putStringArrayList("links", new ArrayList<>(entry.links));
         if (entry.source != null) result.putString("source", entry.source);
+        if (entry.shared) result.putBoolean("shared", true);
         result.putBoolean("clipboard", entry.clipboard); result.putString("identity", entry.identity);
         return result;
     }
@@ -81,7 +90,7 @@ public final class LinkChoiceRequests {
     private static RuntimeSnapshot active(Context context, String source, boolean clipboard) {
         if (context == null || source != null && !HostPolicy.validPackage(source) || clipboard && source != null) return null;
         try {
-            RuntimeSnapshot current = RuntimeSnapshot.parse(RuntimeSnapshot.from(context));
+            RuntimeSnapshot current = RuntimeSnapshot.current(context);
             if (!current.enabled || !current.recognition || clipboard && !current.channels.enabled(RecognitionChannels.Channel.CLIPBOARD)
                     || source != null && !current.sourceScope.allows(source)) return null;
             return current;

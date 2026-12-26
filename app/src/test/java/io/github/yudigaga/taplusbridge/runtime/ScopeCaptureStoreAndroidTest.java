@@ -4,7 +4,9 @@ import android.content.Context;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.AppPolicies;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
+import io.github.yudigaga.taplusbridge.hook.ScopeCapturePayload;
 import io.github.yudigaga.taplusbridge.rules.RuleRepository;
 import java.time.Duration;
 import java.util.Base64;
@@ -97,6 +99,20 @@ public final class ScopeCaptureStoreAndroidTest {
         assertEquals(SOURCE, capture.getString("source")); assertEquals(50, capture.getFloat("x"), 0);
         assertArrayEquals(PNG, readPipe(capture));
         assertTrue(store.take(OWNER, request(nonce), accepted).isEmpty());
+    }
+
+    @Test public void linkIssuedForAnExplicitSourceExpiresWithThatChoice() {
+        config.setAppPolicies(AppPolicies.empty().with(SOURCE, new AppPolicies.Overrides(null, true, null, null)));
+        RuntimeSnapshot accepted = snapshot();
+        String url = "https://example.com/item";
+        String first = store.issueText(OWNER, accepted, metadata(), url);
+        assertEquals(url, store.take(OWNER, request(first), accepted).getString("url"));
+        Bundle other = metadata();
+        other.putString("source", OTHER);
+        assertThrows(IllegalArgumentException.class, () -> store.issueText(OWNER, accepted, other, url));
+        String old = store.issueText(OWNER, accepted, metadata(), url);
+        config.setAppPolicies(AppPolicies.empty());
+        assertTrue(store.take(OWNER, request(old), snapshot()).isEmpty());
     }
 
     @Test public void realSourceTextHasItsOwnSingleUseContentCapability() throws Exception {
@@ -256,6 +272,23 @@ public final class ScopeCaptureStoreAndroidTest {
         assertEquals("image",capture.getString("kind")); assertEquals(url,capture.getString("url"));
         assertArrayEquals(PNG,readPipe(capture));
         assertTrue(store.take(OWNER,request(nonce),accepted).isEmpty());
+    }
+
+    @Test(timeout = 20_000) public void imageCarriesExactEvidenceWithoutAProbeUrl() throws Exception {
+        RuntimeSnapshot accepted = snapshot();
+        assertFalse(accepted.scopeLinkProbe);
+        String[] originals = {"https://example.org/resource.", "https://example.org/other%22."};
+        Bundle metadata = metadata();
+        metadata.putStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY, new String[]{"https://example.org/not-the-pick"});
+        String nonce = store.issueImage(OWNER, accepted, metadata, PNG, null, originals);
+        originals[0] = "https://example.org/not-the-pick";
+        assertTrue(store.take(OWNER+1, request(nonce), accepted).isEmpty());
+        Bundle capture = store.take(OWNER, request(nonce), accepted);
+        assertArrayEquals(new String[]{"https://example.org/resource.", "https://example.org/other%22."},
+                ScopeCapturePayload.structuredUrls(capture));
+        assertFalse(capture.containsKey("url"));
+        assertArrayEquals(PNG, readPipe(capture));
+        assertTrue(store.take(OWNER, request(nonce), accepted).isEmpty());
     }
 
     @Test public void resumeCompletionPreservesTheNativePickWithoutEnablingScreenshots() {

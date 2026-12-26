@@ -36,6 +36,9 @@ public final class RuleJsonCodec {
         catch (JSONException invalid) { throw new IllegalArgumentException("rule-json", invalid); }
     }
     static List<LinkRuleEntry> readArray(JSONArray array, String forcedOrigin) throws JSONException {
+        return RuleSchema.deduplicate(readRows(array, forcedOrigin));
+    }
+    static List<LinkRuleEntry> readRows(JSONArray array, String forcedOrigin) throws JSONException {
         if (array.length() > RuleSchema.MAX_RULES) throw new IllegalArgumentException("too-many-rules");
         List<LinkRuleEntry> entries = new ArrayList<>();
         for (int i = 0; i < array.length(); i++) {
@@ -53,7 +56,7 @@ public final class RuleJsonCodec {
                     target == null ? alternate : target, origin,
                     string(item, "conversion", LinkRuleEntry.CONVERSION_NONE), string(item, "note", ""))));
         }
-        return RuleSchema.deduplicate(entries);
+        return entries;
     }
     static JSONObject item(LinkRuleEntry entry, boolean origin) throws JSONException {
         JSONObject item = new JSONObject();
@@ -79,15 +82,16 @@ public final class RuleJsonCodec {
     }
     static String withoutBom(String json) { return json.startsWith("\uFEFF") ? json.substring(1) : json; }
     /** Platform JSONObject accepts duplicate keys/comments; preflight the complete document first. */
-    static void requireSyntax(String json) {
+    static void requireSyntax(String json) { requireSyntax(json, 10000); }
+    public static void requireSyntax(String json, int nodeLimit) {
         try (JsonReader reader = new JsonReader(new StringReader(withoutBom(json)))) {
             reader.setLenient(false);
-            consume(reader, 0, new int[]{0});
+            consume(reader, 0, new int[]{nodeLimit});
             if (reader.peek() != JsonToken.END_DOCUMENT) throw new IllegalArgumentException("trailing-rule-data");
         } catch (IOException | IllegalStateException invalid) { throw new IllegalArgumentException("invalid-rule-json", invalid); }
     }
     private static void consume(JsonReader reader, int depth, int[] nodes) throws IOException {
-        if (depth > 16 || ++nodes[0] > 10000) throw new IllegalArgumentException("rule-json-complexity");
+        if (depth > 16 || --nodes[0] < 0) throw new IllegalArgumentException("rule-json-complexity");
         switch (reader.peek()) {
             case BEGIN_OBJECT -> {
                 reader.beginObject(); Set<String> names = new HashSet<>();

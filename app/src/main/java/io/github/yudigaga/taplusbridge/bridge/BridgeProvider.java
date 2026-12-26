@@ -26,6 +26,8 @@ import io.github.yudigaga.taplusbridge.capture.CaptureLease;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
 import io.github.yudigaga.taplusbridge.recognition.BatchLinks;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
+import io.github.yudigaga.taplusbridge.rules.RuleRepository;
+import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
 import io.github.yudigaga.taplusbridge.runtime.ModuleProcessLifecycle;
 
 public final class BridgeProvider extends ContentProvider {
@@ -50,6 +52,10 @@ public final class BridgeProvider extends ContentProvider {
         if (context != null && "lens_config".equals(method) && Binder.getCallingUid() == Process.myUid()) {
             Bundle result = new Bundle(); result.putBoolean("enabled", new ConfigStore(context).lensEnabled()); return result;
         }
+        if (context != null && "assist_diagnostic".equals(method) && Binder.getCallingUid() == 1000) {
+            io.github.yudigaga.taplusbridge.recognition.RecognitionReport.save(context, extras);
+            return Bundle.EMPTY;
+        }
         if (context != null && ("capture_take".equals(method) || "capture_report".equals(method) || "probe_valid".equals(method)
                 || ("probe_status".equals(method) && Binder.getCallingUid() == 1000))) {
             if (Binder.getCallingUid() != 1000) return Bundle.EMPTY;
@@ -68,6 +74,7 @@ public final class BridgeProvider extends ContentProvider {
             finally { Binder.restoreCallingIdentity(identity); }
         }
         if (context == null || (!BridgeContract.PREPARE.equals(method) && !"resolve".equals(method)
+                && !BridgeContract.RESOLVE_BATCH.equals(method)
                 && !"recognition_status".equals(method) && !"capture_available".equals(method)
                 && !"capture_arm".equals(method) && !"probe_arm".equals(method) && !"probe_status".equals(method) && !"capture_cancel".equals(method)
                 && !"source_scope".equals(method) && !"lens_config".equals(method)
@@ -155,8 +162,9 @@ public final class BridgeProvider extends ContentProvider {
                 Bundle result = new Bundle(); result.putString("policy", new ConfigStore(context).sourceScope().encode()); return result;
             }
             if ("recognition_channels".equals(method)) {
-                RuntimeSnapshot config = RuntimeSnapshot.parse(RuntimeSnapshot.from(context));
-                Bundle result = new Bundle(); result.putString("channels", config.channels.toJson());
+                RuntimeSnapshot config = RuntimeSnapshot.current(context);
+                String source = extras == null ? null : extras.getString("source");
+                Bundle result = new Bundle(); result.putString("channels", config.channelsFor(source).toJson());
                 result.putString("identity", config.identity);
                 result.putBoolean("active", config.enabled && config.recognition); return result;
             }
@@ -164,20 +172,26 @@ public final class BridgeProvider extends ContentProvider {
                 Bundle result = new Bundle(); result.putBoolean("saved", CaptureBroker.recordProbeStatus(context, extras)); return result;
             }
             if ("capture_available".equals(method)) {
+                String source = extras == null ? null : extras.getString("source");
                 ConfigStore config = new ConfigStore(context);
-                Bundle result = new Bundle(); result.putBoolean("enabled", android.os.Build.VERSION.SDK_INT >= 33
-                        && config.enabled() && config.captureEnabled() && config.recognitionEnabled()
-                        && config.scopeLinkProbeEnabled()
-                        && extras != null && CaptureLease.allowedSource(extras.getString("source")));
-                result.putInt("recognition_delay", config.getDragSettings().recognitionDelayMillis);
-                return result;
+                return ConfigStore.readCommitted(() -> {
+                    var policies = config.appPolicies();
+                    var scope = config.sourceScope();
+                    Bundle result = new Bundle();
+                    result.putBoolean("enabled", android.os.Build.VERSION.SDK_INT >= 33
+                            && config.enabled() && config.captureEnabled() && config.recognitionEnabled()
+                            && CaptureLease.allowedSource(source) && policies.linkProbeFor(source, scope, config.scopeLinkProbeEnabled()));
+                    result.putInt("recognition_delay", policies.recognitionDelayFor(source, scope,
+                            config.getDragSettings().recognitionDelayMillis));
+                    return result;
+                });
             }
             if ("probe_arm".equals(method)) {
                 ConfigStore config = new ConfigStore(context);
                 if (!config.recognitionEnabled()) return declined("recognition_disabled");
-                if (!config.scopeLinkProbeEnabled()) return declined("disabled");
+                if (extras == null || !config.linkProbeFor(extras.getString("source"))) return declined("disabled");
                 return android.os.Build.VERSION.SDK_INT >= 33
-                        ? CaptureBroker.armProbe(context, extras == null ? null : extras.getString("source")) : declined("unsupported_system");
+                        ? CaptureBroker.armProbe(context, extras.getString("source")) : declined("unsupported_system");
             }
             if ("capture_arm".equals(method)) return android.os.Build.VERSION.SDK_INT >= 33
                     ? CaptureBroker.arm(context, extras == null ? null : extras.getString("source")) : declined("unsupported_system");
@@ -186,12 +200,10 @@ public final class BridgeProvider extends ContentProvider {
             }
             if ("recognition_status".equals(method)) {
                 if (extras == null) return Bundle.EMPTY;
-                context.getSharedPreferences("status", Context.MODE_PRIVATE).edit()
-                        .putLong("recognition_at", System.currentTimeMillis())
-                        .putInt("recognition_links", Math.max(0, Math.min(io.github.yudigaga.taplusbridge.recognition.LinkExtractor.MAX_RESULTS, extras.getInt("links"))))
-                        .apply();
+                io.github.yudigaga.taplusbridge.recognition.RecognitionReport.save(context, extras);
                 return Bundle.EMPTY;
             }
+            if (BridgeContract.RESOLVE_BATCH.equals(method)) return resolveBatch(context, arg, extras);
             if (extras != null && extras.getBoolean("local_recognition")
                     && !new ConfigStore(context).recognitionEnabled()) return declined("recognition_disabled");
             if (extras != null && extras.getBoolean("clipboard") && (extras.getString("source") != null
@@ -225,7 +237,7 @@ public final class BridgeProvider extends ContentProvider {
                 if (browser.containsKey("direct")) recordRequest(context);
                 return browser;
             }
-            if ("resolve".equals(method)) return preview(context, plan);
+            if ("resolve".equals(method)) return preview(context, plan.targetPackage());
             Intent direct = LaunchPlanner.directIfReady(context, plan);
             if (direct != null) {
                 Bundle result = new Bundle(); result.putParcelable("direct", direct);
@@ -238,7 +250,7 @@ public final class BridgeProvider extends ContentProvider {
                 if (result.getBoolean("card_thaw_pending")) recordRequest(context);
                 return result;
             }
-            String token = ephemeral ? EphemeralTicketStore.issue(extras) : new TicketStore(context).issue(extras);
+            String token = issueRoute(context, extras);
             Bundle result = new Bundle();
             if (token != null) {
                 result.putString("token", token);
@@ -260,12 +272,65 @@ public final class BridgeProvider extends ContentProvider {
         context.getSharedPreferences("status", Context.MODE_PRIVATE).edit()
                 .putLong("last_request", System.currentTimeMillis()).apply();
     }
-    private static Bundle preview(Context context, LaunchPlanner.Plan plan) throws PackageManager.NameNotFoundException {
+    @SuppressWarnings("deprecation")
+    private static Bundle resolveBatch(Context context, String arg, Bundle query) {
+        if (arg != null || query == null || !java.util.Set.of("links", "source", "clipboard", "known_targets").containsAll(query.keySet())
+                || !(query.get("links") instanceof List<?> links) || links.isEmpty() || links.size() > BridgeContract.PREVIEW_LINKS
+                || query.get("source") != null && (!(query.get("source") instanceof String source) || !HostPolicy.validPackage(source))
+                || query.containsKey("clipboard") && !(query.get("clipboard") instanceof Boolean)) return declined("invalid_request");
+        int chars = 0;
+        for (Object item : links) if (!(item instanceof String url) || (chars += url.length()) > BridgeContract.PREVIEW_CHARS)
+            return declined("invalid_request");
+        java.util.Set<String> known = new java.util.HashSet<>();
+        if (query.containsKey("known_targets")) {
+            if (!(query.get("known_targets") instanceof List<?> names) || names.size() > BatchLinks.MAX_LINKS) return declined("invalid_request");
+            for (Object name : names) {
+                if (!(name instanceof String target) || !HostPolicy.validTarget(target)) return declined("invalid_request");
+                known.add(target);
+            }
+        }
+        ConfigStore config = new ConfigStore(context);
+        String source = query.getString("source");
+        if (!config.recognitionEnabled() || query.getBoolean("clipboard") && (source != null || !config.recognitionChannels().enabled(
+                io.github.yudigaga.taplusbridge.config.RecognitionChannels.Channel.CLIPBOARD))) return declined("recognition_disabled");
+        if (source != null && !config.sourceScope().allows(source)) return declined("source_denied");
+        boolean enabled = config.enabled(), nativeLinks = config.nativeEnabled(), handoff = config.cloudLinkHandoffEnabled();
+        var rules = new RuleRepository(context).effectiveRules();
+        var cleanup = config.queryCleanup();
+        ArrayList<Bundle> results = new ArrayList<>();
+        Bundle targets = new Bundle();
+        for (Object item : links) {
+            Bundle request = new Bundle(); request.putString("source", source); request.putString("url", (String) item);
+            var decision = LaunchPlanner.planWithRules(context, request, enabled, nativeLinks, handoff, rules, cleanup);
+            Bundle row = new Bundle();
+            String name;
+            if (decision.plan() != null) name = decision.plan().targetPackage();
+            else {
+                Bundle browser = ActionTargets.browserFallback(context, BridgeContract.RESOLVE_BATCH, request, decision.reason());
+                if (browser == null) { results.add(declined(decision.reason())); continue; }
+                Intent direct = browser.getParcelable("direct");
+                if (direct == null) { results.add(declined("browser_unavailable")); continue; }
+                name = direct.getPackage();
+                row.putBoolean("browser_fallback", true);
+            }
+            if (!known.contains(name) && !targets.containsKey(name)) {
+                try { targets.putBundle(name, preview(context, name)); }
+                catch (PackageManager.NameNotFoundException | RuntimeException missing) {
+                    results.add(declined("target_missing")); continue;
+                }
+            }
+            row.putString("target", name); results.add(row);
+        }
+        Bundle response = new Bundle();
+        response.putBundle("targets", targets); response.putParcelableArrayList("results", results);
+        return response;
+    }
+    private static Bundle preview(Context context, String target) throws PackageManager.NameNotFoundException {
         PackageManager pm = context.getPackageManager();
-        ApplicationInfo app = pm.getApplicationInfo(plan.targetPackage(),
+        ApplicationInfo app = pm.getApplicationInfo(target,
                 PackageManager.MATCH_DISABLED_COMPONENTS | PackageManager.MATCH_UNINSTALLED_PACKAGES);
         Bundle result = new Bundle();
-        result.putString("target", plan.targetPackage());
+        result.putString("target", target);
         result.putString("title", pm.getApplicationLabel(app).toString());
         try {
             Drawable icon = pm.getApplicationIcon(app);
@@ -275,13 +340,30 @@ public final class BridgeProvider extends ContentProvider {
         } catch (RuntimeException ignored) { }
         return result;
     }
+    private static String issueRoute(Context context, Bundle request) {
+        Bundle copy = new Bundle(request);
+        copy.putString("route_identity", RuntimeSnapshot.current(context).identity);
+        return copy.getBoolean("ephemeral") ? EphemeralTicketStore.issue(copy) : new TicketStore(context).issue(copy);
+    }
+
     public static Bundle consume(Context context, String token) {
-        return token != null && token.startsWith("p_") ? EphemeralTicketStore.consume(token) : new TicketStore(context).consume(token);
+        Bundle request = token != null && token.startsWith("p_")
+                ? EphemeralTicketStore.consume(token) : new TicketStore(context).consume(token);
+        if (request != null && request.containsKey("choice_identity")
+                && !io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.isCurrent(context,
+                        request.getString("source"), request.getBoolean("clipboard"), request.getString("choice_identity"))) return null;
+        return request;
+    }
+
+    /** The in-process chooser has already verified the plan against the selection and live configuration. */
+    public static String issueChoice(Bundle request, String identity) {
+        Bundle copy = new Bundle(request);
+        copy.putString("choice_identity", identity);
+        return EphemeralTicketStore.issue(copy);
     }
     /** Called only from the module's own foreground drop screen after local rule validation. */
     public static String issueDrag(Context context, Bundle request) {
-        return LaunchPlanner.plan(context, request) == null ? null : request.getBoolean("ephemeral")
-                ? EphemeralTicketStore.issue(request) : new TicketStore(context).issue(request);
+        return LaunchPlanner.plan(context, request) == null ? null : issueRoute(context, request);
     }
     @Override public Cursor query(Uri uri, String[] projection, String selection, String[] args, String order) { return null; }
     @Override public String getType(Uri uri) { return null; }

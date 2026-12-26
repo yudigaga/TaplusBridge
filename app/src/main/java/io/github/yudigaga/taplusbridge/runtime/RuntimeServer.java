@@ -75,7 +75,7 @@ public final class RuntimeServer {
     public RuntimeSnapshot sourceCaptureConfiguration() {
         RuntimeSnapshot config = current();
         return config != null && config.build == BuildConfig.VERSION_CODE && config.enabled
-                && (config.recognition || config.scopeCapture || config.scopeLinkProbe) && config.sourceScope.managed
+                && (config.recognition || config.scopeCapture || config.anyLinkProbe()) && config.sourceScope.managed
                 ? config : null;
     }
 
@@ -189,7 +189,7 @@ public final class RuntimeServer {
                 if(cached!=null && !cached.identity.equals(result.identity))revokePolicyOperations();
                 snapshot=result;
                 event("runtime config stage=loaded build="+result.build
-                        +" supplemental_tap="+(result.scopeLinkProbe?"on":"off"));
+                        +" supplemental_tap="+(result.anyLinkProbe()?"on":"off"));
                 perf("snapshot_read",started,"parsed");
                 return result;
             }catch(PackageManager.NameNotFoundException|RuntimeException missing){
@@ -234,7 +234,7 @@ public final class RuntimeServer {
             if ("scope_link_window_check".equals(method) || "scope_link_window_ready".equals(method)) {
                 SourceCapture capture = sourceCapture;
                 return config == null || config.build != BuildConfig.VERSION_CODE || !config.enabled
-                        || !config.scopeLinkProbe || capture == null ? Bundle.EMPTY
+                        || !config.anyLinkProbe() || capture == null ? Bundle.EMPTY
                         : capture.linkWindow(input, config, "scope_link_window_ready".equals(method));
             }
             if ("drag_gesture_claim".equals(method) || "drag_gesture_poll".equals(method)
@@ -259,7 +259,7 @@ public final class RuntimeServer {
             if ("scope_link_probe_owns".equals(method)) {
                 Bundle result = new Bundle(); SourceCapture capture = sourceCapture;
                 result.putBoolean("owned", config != null && config.build == BuildConfig.VERSION_CODE
-                        && config.enabled && config.scopeLinkProbe && config.sourceScope.managed
+                        && config.enabled && input != null && config.linkProbeFor(input.getString("source")) && config.sourceScope.managed
                         && capture != null && capture.ownsLinkPick(input));
                 if (result.getBoolean("owned")) result.putString("identity", config.identity);
                 return result;
@@ -307,7 +307,7 @@ public final class RuntimeServer {
             }
             if ("scope_capture_take".equals(method)) {
                 if (config == null || config.build != BuildConfig.VERSION_CODE || !config.enabled
-                        || (!config.recognition && !config.scopeCapture && !config.scopeLinkProbe)
+                        || (!config.recognition && !config.scopeCapture && !config.anyLinkProbe())
                         || !config.sourceScope.managed) return Bundle.EMPTY;
                 SourceCapture capture = sourceCapture;
                 return capture == null ? Bundle.EMPTY : capture.take(uid, input, config);
@@ -329,11 +329,13 @@ public final class RuntimeServer {
                 result.putString("identity", config.identity);
                 result.putBoolean("scope_capture_enabled", config.enabled && config.scopeCapture);
                 result.putBoolean("source_content_enabled", config.enabled && config.recognition);
-                result.putBoolean("scope_link_probe_enabled", config.enabled && config.scopeLinkProbe); return result;
+                String source = input == null ? null : input.getString("source");
+                result.putBoolean("scope_link_probe_enabled", config.enabled
+                        && (source == null ? config.scopeLinkProbe : config.linkProbeFor(source))); return result;
             }
             if ("recognition_channels".equals(method)) {
                 if (config == null || config.build != BuildConfig.VERSION_CODE) return declined("runtime_unavailable");
-                Bundle result = new Bundle(); result.putString("channels", config.channels.toJson());
+                Bundle result = new Bundle(); result.putString("channels", config.channelsFor(input == null ? null : input.getString("source")).toJson());
                 result.putString("identity", config.identity);
                 result.putBoolean("active", config.enabled && config.recognition); return result;
             }
@@ -345,7 +347,14 @@ public final class RuntimeServer {
             }
             Bundle request=input==null?new Bundle():new Bundle(input);
             return switch(method==null?"":method) {
-                case "capture_available" -> {Bundle b=new Bundle();b.putBoolean("enabled",config.capture && config.recognition && config.scopeLinkProbe && CaptureLease.allowedSource(request.getString("source")));b.putInt("recognition_delay",config.drag.recognitionDelayMillis);yield b;}
+                case "capture_available" -> {
+                    String source = request.getString("source");
+                    Bundle result = new Bundle();
+                    result.putBoolean("enabled", config.capture && config.recognition && config.linkProbeFor(source)
+                            && CaptureLease.allowedSource(source));
+                    result.putInt("recognition_delay", config.recognitionDelayFor(source));
+                    yield result;
+                }
                 case "probe_arm", "capture_arm" -> arm(uid,request,config,"probe_arm".equals(method));
                 case "capture_cancel" -> cancel(uid,request);
                 case "recognition_status", "probe_status" -> Bundle.EMPTY;
@@ -423,7 +432,7 @@ public final class RuntimeServer {
     }
     private synchronized Bundle arm(int owner,Bundle input,RuntimeSnapshot config,boolean probe){
         String source=input.getString("source");
-        if(!config.capture || !config.recognition || (probe && !config.scopeLinkProbe) || !CaptureLease.allowedSource(source))return declined("disabled");
+        if(!config.capture || !config.recognition || (probe && !config.linkProbeFor(source)) || !CaptureLease.allowedSource(source))return declined("disabled");
         try {
             int uid=context.getPackageManager().getApplicationInfo(source,0).uid;if(uid/100000!=0)return declined("invalid_request");
             String nonce=token();capture=new Lease(nonce,source,uid,owner,SystemClock.elapsedRealtime(),false,config.identity,probe);
@@ -443,7 +452,7 @@ public final class RuntimeServer {
         Lease lease=capture;
         if(user!=0 || config==null || !config.usable() || !config.enabled || !config.capture || !config.recognition
                 || lease==null || !lease.nonce().equals(nonce) || !lease.identity().equals(config.identity))return null;
-        if(lease.probe() && !config.scopeLinkProbe)return Bundle.EMPTY;
+        if(lease.probe() && !config.linkProbeFor(lease.source()))return Bundle.EMPTY;
         if("capture_take".equals(method)){
             if(lease.taken() || now<lease.issued() || now-lease.issued()>=2500)return Bundle.EMPTY;
             capture=new Lease(lease.nonce(),lease.source(),lease.sourceUid(),lease.owner(),lease.issued(),true,lease.identity(),lease.probe());
@@ -456,7 +465,7 @@ public final class RuntimeServer {
     public synchronized boolean captureValid(String nonce,int user){
         RuntimeSnapshot config=current();
         return user==0 && capture!=null && capture.probe() && capture.taken() && capture.nonce().equals(nonce)
-                && config!=null && config.usable() && config.enabled && config.recognition && config.capture && config.scopeLinkProbe
+                && config!=null && config.usable() && config.enabled && config.recognition && config.capture && config.linkProbeFor(capture.source())
                 && config.identity.equals(capture.identity());
     }
     private String token(){byte[] bytes=new byte[32];random.nextBytes(bytes);return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);}

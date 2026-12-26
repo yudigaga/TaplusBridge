@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy
 import io.github.yudigaga.taplusbridge.runtime.RuntimePublisher
+import io.github.yudigaga.taplusbridge.recognition.RecognitionReport
 import io.github.yudigaga.taplusbridge.thaw.ThawEngine
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
@@ -116,14 +117,23 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                                 }
                             }
                             "logs" -> item {
-                                QuietText("模块日志由 LSPosed 统一管理，可在 LSPosed 中查看或导出。\n\n复现问题后导出日志，模块标签为 TaplusBridge。\n\n模块记录处理阶段与识别来源，不记录聊天正文或完整链接。",
-                                    Modifier.testTag("message.body"))
+                                var recent by remember { mutableStateOf(RecognitionReport.describe(context)) }
+                                LaunchedEffect(Unit) {
+                                    while (true) {
+                                        kotlinx.coroutines.delay(1000)
+                                        recent = RecognitionReport.describe(context)
+                                    }
+                                }
+                                SectionLabel("最近一次识别")
+                                QuietText(recent, Modifier.testTag("recognition.recent"))
+                                QuietText("诊断不保存正文、图片或完整链接。\n详细日志可在 LSPosed 中按 TaplusBridge 标签查看或导出。",
+                                    Modifier.padding(top = 12.dp).testTag("message.body"))
                             }
                             else -> {
                                 item { OverviewStatus("taplusbridge", snapshot.versionName, "about.version") }
                                 item { OverviewStatus("传送门", snapshot.hostVersion, "about.host") }
                                 item { OverviewStatus("界面", "Miuix", "about.ui") }
-                                item { ArrowPreference(title = "日志与识别诊断", summary = "在 LSPosed 中查看阶段、识别来源及失败原因",
+                                item { ArrowPreference(title = "日志与识别诊断", summary = "查看最近一次识别的通道、耗时及结果",
                                     onClick = { dialog = "logs" }, modifier = Modifier.testTag("action.logs")) }
                             }
                         }

@@ -69,6 +69,9 @@ public final class SystemScopeAssistDeliveryAndroidTest {
     private ScopeCaptureWindow windows;
     private ScopeCaptureWindowAndroidTest.Atms atms;
     private ScopeCaptureWindow.Snapshot target;
+    private String screenshotFailure;
+    private Bitmap screenshot;
+    private final List<Runnable> encoders = new ArrayList<>();
     private SystemAssistContent.Result supplied = new SystemAssistContent.Result(TEXT, List.of());
     private long down, began, readyAt, releasedAt;
 
@@ -108,16 +111,19 @@ public final class SystemScopeAssistDeliveryAndroidTest {
                 new ScopeCaptureWindow.CaptureBackend() {
                     public Class<?> surfaceType() { return Object.class; }
                     public Bitmap capture(Object layer, Object[] excluded, int uid, Rect crop, float scale) {
+                        if (screenshotFailure != null) throw new IllegalStateException(screenshotFailure);
+                        if (screenshot != null) return screenshot;
                         throw new AssertionError("Text-only assist delivery must not capture pixels");
                     }
                 });
         target = windows.inspect(atms, 0, 50, 200);
-        capture = new SystemScopeCapture(null, worker, () -> context, () -> atms, () -> runtime, windows, physical);
+        capture = new SystemScopeCapture(null, worker, () -> context, () -> atms, () -> runtime,
+                windows, physical, encoders::add);
         runtime.setSourceCapture(capture);
         assist = new SystemAssistContent(worker, runtime::sourceContentConfiguration,
-                picked -> windows.validate(atms, picked),
+                picked -> windows.validateBehindHost(atms, picked, HOST_UID),
                 (picked, receiver) -> { replies.add(receiver); return true; },
-                (structure, picked) -> supplied, Runnable::run, ignored -> {}, physical);
+                (structure, picked) -> new AssistContentExtractor.Extraction(supplied), Runnable::run, ignored -> {}, physical);
         capture.setAssistContent(assist);
     }
 
@@ -140,7 +146,7 @@ public final class SystemScopeAssistDeliveryAndroidTest {
         ReflectionHelpers.setField(structure, "mActivityComponent", new ComponentName(target.source, target.activity));
         Bundle data = new Bundle(); data.putParcelable("structure", structure);
         replies.get(0).accept(data);
-        assertEquals(TEXT, assist.read(target, runtime.sourceContentConfiguration(), began).text());
+        assertEquals(supplied.text(), assist.read(target, runtime.sourceContentConfiguration(), began).text());
         long now = SystemClock.uptimeMillis();
         physical.event(0, DEVICE, down, now, MotionEvent.ACTION_UP, now);
         releasedAt = SystemClock.elapsedRealtime(); physical.markReleasedElapsed(releasedAt);
@@ -190,9 +196,111 @@ public final class SystemScopeAssistDeliveryAndroidTest {
         link.pointer(MotionEvent.ACTION_UP, 1, target.x, target.y, down, SystemClock.uptimeMillis(), 20);
         captureReleasedSource();
         Bundle delivered = takeSubmitted();
-        assertEquals(TEXT + "\n" + URL, delivered.getString("text"));
+        assertEquals(TEXT, delivered.getString("text"));
+        assertArrayEquals(new String[]{URL}, delivered.getStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY));
         assertTrue("A real structured URL makes a source click unnecessary", injected.isEmpty());
         assertFalse(delivered.containsKey("url"));
+    }
+
+    @Test public void structuredSourceUrlSurvivesUnavailableScreenshotWithLinkProbeOff() throws Exception {
+        enableScreenshotFallback("capture_unavailable");
+        supplied = new SystemAssistContent.Result(TEXT, List.of(URL));
+
+        beginAssist(); receiveAssistAndRelease();
+        captureReleasedSource();
+
+        Bundle delivered = takeSubmitted();
+        assertEquals(TEXT, delivered.getString("text"));
+        assertArrayEquals(new String[]{URL}, delivered.getStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY));
+        assertFalse(delivered.containsKey("url"));
+    }
+
+    @Test public void plainTextSourceUrlSurvivesUnavailableScreenshotWithLinkProbeOff() throws Exception {
+        enableScreenshotFallback("capture_unavailable");
+        String text = TEXT + "\n" + URL;
+        supplied = new SystemAssistContent.Result(text, List.of());
+
+        beginAssist(); receiveAssistAndRelease();
+        captureReleasedSource();
+
+        Bundle delivered = takeSubmitted();
+        assertEquals(text, delivered.getString("text"));
+        assertFalse(delivered.containsKey(ScopeCapturePayload.STRUCTURED_URLS_KEY));
+        assertFalse(delivered.containsKey("url"));
+    }
+
+    @Test public void secureScreenshotRejectionDoesNotFallBackToAnAssistLink() throws Exception {
+        enableScreenshotFallback("capture_secure_buffer");
+        supplied = new SystemAssistContent.Result(TEXT, List.of(URL));
+
+        beginAssist(); receiveAssistAndRelease();
+        captureReleasedSource();
+
+        assertTrue(starts.isEmpty());
+    }
+
+    @Test public void currentPostLinkSurvivesAnImageLostDuringEncoding() throws Exception {
+        enableScreenshotFallback(null);
+        screenshot = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        supplied = new SystemAssistContent.Result(TEXT, List.of(URL));
+        beginAssist(); receiveAssistAndRelease();
+        captureReleasedSource();
+        assertTrue(starts.isEmpty());
+        assertEquals(1, encoders.size());
+        screenshot.recycle();
+        encoders.get(0).run();
+        ShadowLooper.idleMainLooper();
+        assertArrayEquals(new String[]{URL}, takeSubmitted().getStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY));
+    }
+
+    @Test public void anImageFailureCannotTransferAPreviousGesturesLink() throws Exception {
+        enableScreenshotFallback(null);
+        screenshot = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        supplied = new SystemAssistContent.Result(TEXT, List.of(URL));
+        beginAssist(); receiveAssistAndRelease();
+        captureReleasedSource();
+        assertEquals(1, encoders.size());
+        long now = SystemClock.uptimeMillis();
+        MotionEvent next = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 50, 200, 0);
+        try { capture.pointer(next, 0, true); } finally { next.recycle(); }
+        screenshot.recycle();
+        encoders.get(0).run();
+        ShadowLooper.idleMainLooper();
+        assertTrue(starts.isEmpty());
+    }
+
+    @Test public void sameGestureCanFinishWhenTheVerifiedHostPanelAppearsOverThePost() throws Exception {
+        supplied = new SystemAssistContent.Result(TEXT, List.of(URL));
+        beginAssist(); receiveAssistAndRelease();
+        showOverlay(HOST_UID);
+        captureReleasedSource();
+        Bundle delivered = takeSubmitted();
+        assertArrayEquals(new String[]{URL}, delivered.getStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY));
+        assertTrue(injected.isEmpty());
+    }
+
+    @Test public void anUnrelatedOverlayCannotReceiveOrExposeTheSelectedLink() throws Exception {
+        supplied = new SystemAssistContent.Result(TEXT, List.of(URL));
+        beginAssist(); receiveAssistAndRelease();
+        showOverlay(HOST_UID + 1);
+        captureReleasedSource();
+        assertTrue(starts.isEmpty());
+    }
+
+    private void showOverlay(int uid) {
+        var overlay = new ScopeCaptureWindowAndroidTest.Window();
+        overlay.mOwnerUid = uid;
+        overlay.mAttrs.packageName = HostPolicy.HOST_PACKAGE;
+        overlay.mAttrs.type = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        overlay.mActivityRecord = null;
+        atms.mWindowManager.mRoot.display.hit = overlay;
+        atms.mWindowManager.mRoot.display.mCurrentFocus = overlay;
+    }
+
+    private void enableScreenshotFallback(String reason) {
+        screenshotFailure = reason;
+        assertTrue(settings.saveSourceScope(SourceScopePolicy.Mode.BLACKLIST, List.of(), List.of(), true, false));
+        stored.edit().putString(RuntimeSnapshot.KEY, RuntimeSnapshot.from(RuntimeEnvironment.getApplication())).commit();
     }
 
     @Test public void validStructureResponseAtOnePointFiveSecondsStillCompletesReleasedRecognition() throws Exception {

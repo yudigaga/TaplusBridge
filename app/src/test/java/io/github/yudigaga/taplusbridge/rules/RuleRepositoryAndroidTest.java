@@ -204,6 +204,39 @@ public final class RuleRepositoryAndroidTest {
         assertFalse(result.success); assertTrue(result.message.contains("磁盘写入与恢复均未确认"));
         assertEquals(1, storage.commits); assertEquals(32, failing.onlineRules().size());
     }
+    @Test public void targetDeletionRequiresTheSameRowsButKeepsOtherApplicationsNewRules() {
+        manual();
+        List<LinkRuleEntry> confirmed = repository.manualRules();
+        repository.saveManualRule(-1, "*", "other.example", "com.example.other", "none", "");
+        repository.saveManualRule(0, "*", "changed.example", "com.example.manual", "none", "");
+        assertThrows(IllegalStateException.class,
+                () -> repository.deleteManualRulesForTarget("com.example.manual", confirmed));
+        assertEquals(2, repository.manualRules().size());
+        List<LinkRuleEntry> updated = List.of(repository.manualRules().get(0));
+        repository.saveManualRule(-1, "com.example.manual", "ed2k:", "com.example.other", "none", "");
+        repository.deleteManualRulesForTarget("com.example.manual", updated);
+        RuleRepository reopened = new RuleRepository(context);
+        assertEquals(2, reopened.manualRules().size());
+        assertEquals("other.example", reopened.manualRules().get(0).host);
+        assertEquals("com.example.manual", reopened.manualRules().get(1).sourcePackage);
+        assertEquals("ed2k:", reopened.manualRules().get(1).host);
+        assertThrows(IllegalStateException.class,
+                () -> reopened.deleteManualRulesForTarget("com.example.manual", updated));
+    }
+
+    @Test public void failedTargetDeletionRestoresEverySourceInTheGroup() {
+        manual();
+        repository.saveManualRule(-1, "*", "magnet:", "com.example.manual", "none", "");
+        List<LinkRuleEntry> before = repository.manualRules();
+        FailingCommits storage = new FailingCommits(context.getSharedPreferences(RuleRepository.PREFS, Context.MODE_PRIVATE));
+        RuleRepository failing = new RuleRepository(context, client, storage.prefs);
+        storage.failNext = 1;
+        assertThrows(IllegalStateException.class,
+                () -> failing.deleteManualRulesForTarget("com.example.manual", before));
+        assertEquals(before, new RuleRepository(context).manualRules());
+        assertEquals(32, failing.onlineRules().size());
+    }
+
     @Test public void failedManualCommitRestoresThePreviousManualRows() {
         manual(); FailingCommits storage = new FailingCommits(context.getSharedPreferences(RuleRepository.PREFS, Context.MODE_PRIVATE));
         RuleRepository failing = new RuleRepository(context, client, storage.prefs); storage.failNext = 1;

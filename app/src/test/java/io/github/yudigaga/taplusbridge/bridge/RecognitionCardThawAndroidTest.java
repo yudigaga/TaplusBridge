@@ -13,14 +13,18 @@ import android.os.ResultReceiver;
 import android.os.UserManager;
 import io.github.yudigaga.taplusbridge.rules.LinkRuleEntry;
 import io.github.yudigaga.taplusbridge.rules.RuleRepository;
+import io.github.yudigaga.taplusbridge.thaw.ThawEngine;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowLog;
 import org.robolectric.shadow.api.Shadow;
 import org.robolectric.shadows.ShadowPackageManager;
 import org.robolectric.shadows.ShadowUserManager;
@@ -53,7 +57,7 @@ public final class RecognitionCardThawAndroidTest extends BridgeRobolectricFixtu
         Bundle request = frozenLauncher(NATIVE);
         request.remove("source");
         Reply reply = new Reply();
-        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent) -> {
+        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent, attempt) -> {
             assertEquals(NATIVE, pkg);
             assertTrue(stillCurrent.getAsBoolean());
             enabledLauncher(pkg);
@@ -78,13 +82,36 @@ public final class RecognitionCardThawAndroidTest extends BridgeRobolectricFixtu
     @Test public void failedThawFinishesOnceWithoutTargetOrAnotherJob() {
         Bundle request = frozenLauncher(NATIVE);
         Reply reply = new Reply();
-        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent) -> false);
+        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent, attempt) -> false);
         assertTrue(thaw.prepare(context, request, LaunchPlanner.plan(context, request), reply, hostUid, thaw.begin())
                 .getBoolean("card_thaw_pending"));
         work.remove().run();
         assertEquals(List.of(0), reply.codes);
         assertTrue(reply.result.isEmpty());
         assertTrue(work.isEmpty());
+    }
+
+    @Test public void missingShizukuServiceLeavesReaderDisabledAndReturnsNoTarget() throws Exception {
+        config.setMode(ThawEngine.Mode.SHIZUKU);
+        assertFalse(ThawEngine.shizukuGranted());
+        Bundle request = frozenLauncher(NATIVE);
+        long attempt = 78;
+        request.putLong(CardThawTrace.ATTEMPT, attempt);
+        Reply reply = new Reply();
+        var thaw = new RecognitionCardThaw(work::add, ThawEngine::thawRecognitionCard);
+        assertTrue(thaw.prepare(context, request, LaunchPlanner.plan(context, request), reply, hostUid, thaw.begin())
+                .getBoolean("card_thaw_pending"));
+
+        FutureTask<Void> worker = new FutureTask<>(work.remove(), null);
+        new Thread(worker).start();
+        worker.get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(0), reply.codes);
+        assertTrue(reply.result.isEmpty());
+        assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER,
+                context.getPackageManager().getApplicationEnabledSetting(NATIVE));
+        assertTrue(ShadowLog.getLogsForTag("TaplusBridge").stream().anyMatch(entry -> entry.msg.equals(
+                "card_thaw attempt=78 stage=command outcome=failed completed=false exit=-1")));
     }
 
     @Test public void changedRuleAfterEnableDoesNotReleaseTheOldTarget() {
@@ -96,7 +123,7 @@ public final class RecognitionCardThawAndroidTest extends BridgeRobolectricFixtu
         registerEntry(route);
         install(OTHER, true, true);
         Reply reply = new Reply();
-        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent) -> {
+        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent, attempt) -> {
             install(pkg, true, true);
             registerEntry(route);
             rules.replaceManualRules(List.of(linkRule(OTHER)));
@@ -117,7 +144,7 @@ public final class RecognitionCardThawAndroidTest extends BridgeRobolectricFixtu
         Reply current = new Reply();
         List<String> operations = new ArrayList<>();
         RecognitionCardThaw[] coordinator = new RecognitionCardThaw[1];
-        coordinator[0] = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent) -> {
+        coordinator[0] = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent, attempt) -> {
             operations.add(pkg);
             if (NATIVE.equals(pkg)) {
                 Bundle queued = coordinator[0].prepare(context, second, LaunchPlanner.plan(context, second), current, hostUid,
@@ -141,7 +168,7 @@ public final class RecognitionCardThawAndroidTest extends BridgeRobolectricFixtu
         Bundle request = frozenLauncher(NATIVE);
         ShadowUserManager user = Shadow.extract(context.getSystemService(UserManager.class));
         user.setUserRestriction(Process.myUserHandle(), UserManager.DISALLOW_APPS_CONTROL, true);
-        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent) -> {
+        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent, attempt) -> {
             fail("device policy forbids app control");
             return false;
         });

@@ -35,7 +35,7 @@ public final class RuleEditorValidation {
                 && !LinkRuleEntry.CONVERSION_FIXED_DEEP_LINK.equals(conversion)) errors.add("URL 转换类型无效");
         if (note.length() > 160) errors.add("备注不能超过 160 个字符");
         Set<String> hosts = new LinkedHashSet<>();
-        String input = text == null ? "" : text.trim();
+        String input = text == null ? "" : RouteLink.normalizePastedEd2k(text.trim());
         String[] tokens = RouteLink.valid(input) ? new String[]{input} : input.split("[,，;；\\n\\r]+");
         for (String token : tokens) {
             if (token.trim().isEmpty()) continue;
@@ -81,7 +81,7 @@ public final class RuleEditorValidation {
             throw new IllegalArgumentException("请选择发起应用、填写完整包名，或用 * 测试剪贴板来源");
         }
         try {
-            String key = RouteLink.ruleKey(url == null ? "" : url.trim());
+            String key = RouteLink.ruleKey(url == null ? "" : RouteLink.normalizePastedEd2k(url.trim()));
             if (key == null) throw new IllegalArgumentException();
             List<String> hosts = RuleSchema.normalizeUserHosts(key);
             if (hosts.size() != 1) throw new IllegalArgumentException();

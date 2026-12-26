@@ -20,4 +20,21 @@ public final class TranslationStore {
         if (!preferences.edit().putString("settings", settings.toJson()).commit())
             throw new IllegalStateException("翻译设置保存失败，请重试");
     }
+    public void restorePortable(TranslationSettings portable, Runnable saveSettings) {
+        portable.validatePortable();
+        String previous = preferences.getString("settings", null);
+        TranslationSettings local = load();
+        TranslationSettings merged = new TranslationSettings(portable.mode, portable.appComponent, portable.appAction,
+                local.endpoint, local.apiKey, portable.model, portable.targetLanguage, portable.systemPrompt);
+        String raw = merged.toJson();
+        TranslationSettings.parse(raw);
+        try {
+            if (!preferences.edit().putString("settings", raw).commit()) throw new IllegalStateException("翻译设置保存失败");
+            saveSettings.run();
+        } catch (RuntimeException failure) {
+            if (!preferences.edit().putString("settings", previous).commit())
+                throw new IllegalStateException("翻译设置已还原到内存，磁盘保存未确认", failure);
+            throw failure;
+        }
+    }
 }

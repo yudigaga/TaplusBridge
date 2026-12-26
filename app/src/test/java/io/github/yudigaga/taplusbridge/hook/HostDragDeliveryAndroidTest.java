@@ -184,6 +184,7 @@ public final class HostDragDeliveryAndroidTest {
         assertTrue(added.get());
         assertEquals(AsyncTask.Status.PENDING, FakeRecognitionHost.task.getStatus());
         assertEquals("Current ready and final-snapshot path has four policy IPC reads", 4, provider.policyReads.get());
+        assertEquals(java.util.Collections.nCopies(4, "com.example.source"), provider.policySources);
         assertDelivered("recognized words", List.of(URL, SECOND_URL));
     }
 
@@ -492,9 +493,9 @@ public final class HostDragDeliveryAndroidTest {
     private void arm(boolean image, boolean preserveNative) throws Exception {
         Class<?> type = Class.forName(HostDragHooks.class.getName() + "$Pending");
         Constructor<?> constructor = type.getDeclaredConstructor(long.class, Object.class, String.class,
-                String.class, boolean.class, boolean.class, boolean.class, long.class);
+                String.class, String.class, boolean.class, boolean.class, boolean.class, long.class);
         constructor.setAccessible(true);
-        pending = constructor.newInstance(GENERATION, result, TOKEN, "share", true, image, preserveNative,
+        pending = constructor.newInstance(GENERATION, result, TOKEN, "share", "com.example.source", true, image, preserveNative,
                 SystemClock.elapsedRealtime() + 20_000);
         field(HostDragHooks.class, "pending").set(host, pending);
     }
@@ -593,6 +594,7 @@ public final class HostDragDeliveryAndroidTest {
     public static final class RecordingProvider extends ContentProvider {
         RecognitionChannels channels = RecognitionChannels.defaults();
         final AtomicInteger policyReads = new AtomicInteger();
+        final List<String> policySources = new CopyOnWriteArrayList<>();
         final List<Bundle> completions = new CopyOnWriteArrayList<>();
         long completionMillis;
         RuntimeException completionFailure;
@@ -603,6 +605,7 @@ public final class HostDragDeliveryAndroidTest {
             Bundle response = new Bundle();
             if (RecognitionChannels.KEY.equals(method)) {
                 policyReads.incrementAndGet();
+                policySources.add(request == null ? null : request.getString("source"));
                 if (policyMillis > 0) ShadowSystemClock.advanceBy(Duration.ofMillis(policyMillis));
                 if (policyFailure != null) throw policyFailure;
                 response.putBoolean("active", true); response.putString("identity", "c".repeat(64));

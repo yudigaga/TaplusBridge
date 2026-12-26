@@ -3,14 +3,25 @@ package io.github.yudigaga.taplusbridge.bridge;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Process;
 import android.os.ResultReceiver;
+import android.os.UserManager;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.QueryCleanup;
 import io.github.yudigaga.taplusbridge.config.ResultWindowSettings;
+import io.github.yudigaga.taplusbridge.rules.LinkRuleEntry;
+import io.github.yudigaga.taplusbridge.rules.RuleRepository;
+import io.github.yudigaga.taplusbridge.selection.SelectionTargets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -19,7 +30,12 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadow.api.Shadow;
 import org.robolectric.shadows.ShadowBinder;
+import org.robolectric.shadows.ShadowLog;
+import org.robolectric.shadows.ShadowPackageManager;
+import org.robolectric.shadows.ShadowUserManager;
+import org.robolectric.util.ReflectionHelpers;
 
 import static org.junit.Assert.*;
 
@@ -67,6 +83,28 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertNull(BridgeProvider.consume(context, token));
     }
 
+    @Test public void changedCleanupInvalidatesAlreadyIssuedHostAndDragRequests() {
+        ShadowBinder.setCallingUid(hostUid);
+        String url = "https://b23.tv/abc123?campaign=test";
+        String token = provider.call(BridgeContract.PREPARE, null, web(url)).getString("token");
+        assertNotNull(token);
+        Bundle drag = web(url);
+        drag.putBoolean("ephemeral", true);
+        String transientToken = BridgeProvider.issueDrag(context, drag);
+        assertNotNull(transientToken);
+        new ConfigStore(context).setQueryCleanup(io.github.yudigaga.taplusbridge.config.QueryCleanup
+                .fromEditor(true, "b23.tv campaign"));
+        for (String issued : java.util.List.of(token, transientToken)) {
+            Bundle previous = BridgeProvider.consume(context, issued);
+            LaunchPlanner.PlanningResult rejected = LaunchPlanner.planWithReason(context, previous);
+            assertNull(rejected.plan());
+            assertEquals("configuration_changed", rejected.reason());
+            assertNull(BridgeProvider.consume(context, issued));
+        }
+        String next = provider.call(BridgeContract.PREPARE, null, web(url)).getString("token");
+        assertNotNull(LaunchPlanner.plan(context, BridgeProvider.consume(context, next)));
+    }
+
     @Test public void allowedSourceReadsToolbarTargetsThroughItsOwnAuthenticatedEndpoint() {
         new ConfigStore(context).setEnabled(true);
         int sourceUid = hostUid + 1;
@@ -80,6 +118,33 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertTrue(provider.call("selection_actions", null, extra).isEmpty());
         ShadowBinder.setCallingUid(sourceUid + 1);
         assertTrue(provider.call("selection_actions", null, request).isEmpty());
+    }
+
+    @Test public void toolbarUsesOnlyRuleDigestsAndHonorsCleanupSwitch() {
+        ConfigStore config = new ConfigStore(context);
+        config.setEnabled(true);
+        selectBrowser();
+        int sourceUid = hostUid + 1;
+        ShadowPackageManager packages = Shadow.extract(context.getPackageManager());
+        packages.setPackagesForUid(sourceUid, "example.source");
+        ShadowBinder.setCallingUid(sourceUid);
+        Bundle request = new Bundle(); request.putString("source", "example.source");
+        config.setQueryCleanup(QueryCleanup.fromEditor(true, "private.example custom_id trace"));
+        Bundle response = provider.call("selection_actions", null, request);
+        assertEquals(Set.of("enabled", "browser_configured", "translation_configured",
+                "browser_package", "browser_title", "browser_icon", "browser_cleanup"), response.keySet());
+        assertEquals(64, response.getByteArray("browser_cleanup").length);
+        SelectionTargets targets = SelectionTargets.parse(response);
+        String url = "https://private.example/p?custom_id=1&keep=%2B&trace=2#f";
+        assertEquals("https://private.example/p?keep=%2B#f", targets.browserIntent(url).getDataString());
+        String signed = url.replace("#f", "&sig=abc#f");
+        assertEquals(signed, targets.browserIntent(signed).getDataString());
+        String other = url.replace("private.example", "other.example");
+        assertEquals(other, targets.browserIntent(other).getDataString());
+        config.setQueryCleanup(QueryCleanup.disabled());
+        Bundle disabled = provider.call("selection_actions", null, request);
+        assertFalse(disabled.containsKey("browser_cleanup"));
+        assertEquals(url, SelectionTargets.parse(disabled).browserIntent(url).getDataString());
     }
 
     @Test public void updatedHostCanResolveAndPrepareSingleUseTicket() {
@@ -248,6 +313,18 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertNull(provider.call(BridgeContract.PREPARE, null, web("https://b23.tv/abc123")).getString("token"));
     }
 
+    @Test public void onlyTheFrameworkCanReportAnEmptyAssistSelection() {
+        var event = io.github.yudigaga.taplusbridge.recognition.RecognitionReport.event(
+                android.os.SystemClock.elapsedRealtime(), io.github.yudigaga.taplusbridge.recognition.RecognitionReport.ASSIST,
+                0, io.github.yudigaga.taplusbridge.recognition.RecognitionReport.GAP);
+        ShadowBinder.setCallingUid(hostUid);
+        provider.call("assist_diagnostic", null, event);
+        assertFalse(io.github.yudigaga.taplusbridge.recognition.RecognitionReport.describe(context).contains("相邻卡片"));
+        ShadowBinder.setCallingUid(1000);
+        provider.call("assist_diagnostic", null, event);
+        assertTrue(io.github.yudigaga.taplusbridge.recognition.RecognitionReport.describe(context).contains("相邻卡片"));
+    }
+
     @Test public void previewReturnsActualTargetLabelWithoutIssuingLaunchTicket() {
         ShadowBinder.setCallingUid(hostUid);
         Bundle preview = provider.call("resolve", null, web("https://b23.tv/abc123"));
@@ -316,6 +393,77 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertEquals("card_thaw_unavailable", response.getString("reason"));
         assertFalse(response.containsKey("direct"));
         assertFalse(response.containsKey("token"));
+    }
+
+    @Test public void userDisabledWebCardWaitsForEnableAndReturnsTheSamePinnedActivityOnce() {
+        Shadow.<ShadowUserManager>extract(context.getSystemService(UserManager.class)).setUserForeground(true);
+        ShadowBinder.setCallingUid(hostUid);
+        String url = "https://reader.test/reel?key=fixture-private-value";
+        new RuleRepository(context).replaceManualRules(List.of(new LinkRuleEntry("*", "reader.test", NATIVE,
+                LinkRuleEntry.SOURCE_MANUAL, LinkRuleEntry.CONVERSION_NONE, "")));
+        Intent route = new Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(NATIVE);
+        ComponentName entry = new ComponentName(NATIVE, NATIVE + ".Entry");
+        PackageManager packages = context.getPackageManager();
+        ShadowPackageManager shadowPackages = Shadow.extract(packages);
+        shadowPackages.setResolveInfosForIntent(route, List.of(actionHandler(NATIVE, "Reader")));
+        var work = new ArrayDeque<Runnable>();
+        long attempt = 724_104L;
+        var thaw = new RecognitionCardThaw(work::add, (ctx, pkg, mode, stillCurrent, traceAttempt) -> {
+            assertEquals(NATIVE, pkg);
+            assertEquals(attempt, traceAttempt);
+            assertTrue(stillCurrent.getAsBoolean());
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, packages.getApplicationEnabledSetting(pkg));
+            shadowPackages.setResolveInfosForIntent(route, List.of(actionHandler(pkg, "Reader")));
+            packages.setApplicationEnabledSetting(pkg, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, 0);
+            return true;
+        });
+        ReflectionHelpers.setField(provider, "cardThaw", thaw);
+
+        List<Integer> codes = new ArrayList<>();
+        List<Bundle> callbacks = new ArrayList<>();
+        Bundle request = web(url);
+        request.putBoolean("ephemeral", true);
+        request.putBoolean("local_recognition", true);
+        request.putParcelable("recognition_card_receiver", new ResultReceiver(null) {
+            @Override protected void onReceiveResult(int code, Bundle data) {
+                codes.add(code);
+                callbacks.add(data);
+            }
+        });
+        Bundle enabled = provider.call(BridgeContract.PREPARE, null, request);
+        assertTrue(route.filterEquals(enabled.getParcelable("direct", Intent.class)));
+        assertFalse(enabled.getBoolean("card_thaw_pending"));
+        assertTrue(work.isEmpty());
+        assertTrue(callbacks.isEmpty());
+
+        install(NATIVE, true, false);
+        packages.setApplicationEnabledSetting(NATIVE, PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, 0);
+        request.putLong("recognition_card_attempt", attempt);
+        Bundle pending = provider.call(BridgeContract.PREPARE, null, request);
+        assertTrue(pending.getBoolean("card_thaw_pending"));
+        assertFalse(pending.containsKey("direct"));
+        assertFalse(pending.containsKey("token"));
+        Intent approved = pending.getParcelable("card_target", Intent.class);
+        assertNotNull(approved);
+        assertTrue(new Intent(route).setComponent(entry).filterEquals(approved));
+        assertTrue(callbacks.isEmpty());
+        assertEquals(1, work.size());
+
+        work.remove().run();
+        assertEquals(PackageManager.COMPONENT_ENABLED_STATE_ENABLED, packages.getApplicationEnabledSetting(NATIVE));
+        assertEquals(List.of(1), codes);
+        assertEquals(1, callbacks.size());
+        assertEquals(Set.of("target"), callbacks.get(0).keySet());
+        assertTrue(approved.filterEquals(callbacks.get(0).getParcelable("target", Intent.class)));
+        assertTrue(work.isEmpty());
+
+        String tracePrefix = "card_thaw attempt=" + attempt;
+        List<String> trace = ShadowLog.getLogsForTag("TaplusBridge").stream().map(log -> log.msg)
+                .filter(message -> message.startsWith(tracePrefix + " ")).toList();
+        assertTrue(trace.contains(tracePrefix + " stage=eligibility outcome=accepted observed_setting=3"));
+        assertTrue(trace.contains(tracePrefix + " stage=target outcome=ready observed_setting=1"));
+        assertTrue(trace.stream().noneMatch(message -> message.contains("reader.test")
+                || message.contains("fixture-private-value")));
     }
 
     @Test public void managedSourceScopeDeniesThawWithUnknownSourceWhileDirectKeepsExistingRouting() {
@@ -437,6 +585,48 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertTrue(provider.call("action_target", null, request).isEmpty());
     }
 
+    @Test public void localPreviewSharesDisplayDataButKeepsDecisionsAndBrowserFallbackPerLink() {
+        selectBrowser();
+        Bundle query = new Bundle();
+        query.putStringArrayList("links",new ArrayList<>(List.of("https://b23.tv/abc123", "https://ordinary.example/article",
+                "https://b23.tv/xyz", "invalid", "https://b23.tv/abc123")));
+        ShadowBinder.setCallingUid(hostUid);
+        Bundle response = provider.call("resolve_batch", null, query);
+        ArrayList<Bundle> rows = response.getParcelableArrayList("results");
+        assertNotNull(rows); assertEquals(5, rows.size());
+        assertEquals(BILI,rows.get(0).getString("target"));
+        assertEquals("com.example.browser",rows.get(1).getString("target"));
+        assertTrue(rows.get(1).getBoolean("browser_fallback"));
+        assertFalse(rows.get(2).getBoolean("browser_fallback"));
+        assertEquals("invalid_request",rows.get(3).getString("reason"));
+        assertEquals(BILI,rows.get(4).getString("target"));
+        assertEquals(Set.of(BILI,"com.example.browser"),response.getBundle("targets").keySet());
+        assertNull(response.getString("token"));
+        context.getSharedPreferences("taplus_bridge_browser",0).edit().clear().commit();
+        query.putStringArrayList("known_targets", new ArrayList<>(List.of(BILI)));
+        Bundle changed = provider.call("resolve_batch",null,query);
+        rows = changed.getParcelableArrayList("results");
+        assertEquals("no_match",rows.get(1).getString("reason"));
+        assertEquals(BILI,rows.get(2).getString("target"));
+        assertTrue(changed.getBundle("targets").isEmpty());
+    }
+    @Test public void previewBatchRejectsExcessDataSpoofedRequestsAndUntrustedCallers() {
+        Bundle query = new Bundle();
+        query.putStringArrayList("links",new ArrayList<>(List.of("https://b23.tv/one","https://b23.tv/two")));
+        ShadowBinder.setCallingUid(hostUid + 1);
+        assertTrue(provider.call("resolve_batch",null,query).isEmpty());
+        ShadowBinder.setCallingUid(hostUid);
+        query.putString("explicit_target", BILI);
+        assertEquals("invalid_request",provider.call("resolve_batch",null,query).getString("reason"));
+        query.remove("explicit_target");
+        query.putStringArrayList("links",new ArrayList<>(java.util.Collections.nCopies(17,"https://b23.tv/one")));
+        assertEquals("invalid_request",provider.call("resolve_batch",null,query).getString("reason"));
+        query.putStringArrayList("links",new ArrayList<>(java.util.Collections.nCopies(3,"https://b23.tv/" + "x".repeat(6000))));
+        assertEquals("invalid_request",provider.call("resolve_batch",null,query).getString("reason"));
+        query.putStringArrayList("links",new ArrayList<>(List.of("https://b23.tv/one","https://b23.tv/two")));
+        new ConfigStore(context).setRecognitionEnabled(false);
+        assertEquals("recognition_disabled",provider.call("resolve_batch",null,query).getString("reason"));
+    }
     @Test public void selectedBrowserIsSharedByUnmatchedPreviewAndActualLaunchWhileRulesWin() {
         selectBrowser(); ShadowBinder.setCallingUid(hostUid);
         Bundle preview = provider.call("resolve", null, web("https://ordinary.example/article"));

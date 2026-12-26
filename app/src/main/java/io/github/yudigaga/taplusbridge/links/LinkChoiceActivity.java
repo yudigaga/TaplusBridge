@@ -2,15 +2,21 @@ package io.github.yudigaga.taplusbridge.links;
 
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.Toast;
 import androidx.activity.ComponentActivity;
 import io.github.yudigaga.taplusbridge.R;
 import io.github.yudigaga.taplusbridge.bridge.BridgeProvider;
 import io.github.yudigaga.taplusbridge.bridge.LaunchPlanner;
+import io.github.yudigaga.taplusbridge.browser.BrowserApps;
+import io.github.yudigaga.taplusbridge.browser.BrowserStore;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.QueryCleanup;
 import io.github.yudigaga.taplusbridge.recognition.BatchLinks;
 import io.github.yudigaga.taplusbridge.recognition.RouteLink;
 import io.github.yudigaga.taplusbridge.rules.LinkRuleEntry;
@@ -25,13 +31,40 @@ import java.util.Map;
 /** Link choices use recognition policy directly and never require the long-press drag switch. */
 public final class LinkChoiceActivity extends ComponentActivity {
     private static final long SESSION_TTL = 5 * 60_000L;
+    private enum Step { ROOT, WEBSITES, GROUPS, SELECT, COPY }
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable expire = () -> failure("等待超时，请重新识别。");
     private Session session;
+
+    /** No Activity references survive recreation. Delivery revalidates the session identity after planning. */
+    private record Routing(boolean enabled, boolean nativeLinks, boolean handoff,
+                           List<LinkRuleEntry> rules, QueryCleanup cleanup) {
+        static Routing read(Context context) {
+            ConfigStore config = new ConfigStore(context);
+            return ConfigStore.readCommitted(() -> new Routing(config.enabled(), config.nativeEnabled(),
+                    config.cloudLinkHandoffEnabled(), List.copyOf(new RuleRepository(context).effectiveRules()),
+                    config.queryCleanup()));
+        }
+        LaunchPlanner.PlanningResult plan(Context context, Bundle request) {
+            return LaunchPlanner.planWithRules(context, request, enabled, nativeLinks, handoff, rules, cleanup);
+        }
+    }
     private static final class Session {
-        final List<String> links; final String source, identity; final boolean clipboard; final long began;
-        List<String> selected = List.of(); String target; boolean closed;
+        final List<String> links; final String source, identity; final boolean clipboard, shared; final long began;
+        final List<String> websites = new ArrayList<>(), downloads = new ArrayList<>();
+        final Map<String, List<String>> groups = new LinkedHashMap<>();
+        final Map<String, boolean[]> checks = new LinkedHashMap<>();
+        final List<String> webLabels = new ArrayList<>(), webTargets = new ArrayList<>();
+        Step step = Step.ROOT;
+        Routing routing;
+        List<String> selected = List.of();
+        String target, copyTitle;
+        boolean closed, offerOriginal, keepOriginal;
         Session(Bundle request) {
             links = LinkChoiceRequests.normalize(request.get("links")); source = request.getString("source");
+            shared = request.getBoolean("shared");
             identity = request.getString("identity"); clipboard = request.getBoolean("clipboard"); began = SystemClock.elapsedRealtime();
+            for (String link : links) (RouteLink.validHttp(link) ? websites : downloads).add(link);
         }
     }
 
@@ -43,12 +76,23 @@ public final class LinkChoiceActivity extends ComponentActivity {
             if (request != null) try { session = new Session(request); } catch (RuntimeException ignored) { }
         }
         if (!current()) { failure("链接选择已失效，请回到传送门重新识别。"); return; }
-        root();
+        main.postDelayed(expire, SESSION_TTL - (SystemClock.elapsedRealtime() - session.began));
+        switch (session.step) {
+            case ROOT -> root();
+            case WEBSITES -> websites(session.websites);
+            case GROUPS -> showGroups();
+            case SELECT -> selectDownloads(session.groups.get(session.target), session.target);
+            case COPY -> showCopy();
+        }
+    }
+    @Override protected void onDestroy() {
+        main.removeCallbacks(expire);
+        super.onDestroy();
     }
     @Override public Object onRetainCustomNonConfigurationInstance() { return session; }
     @Override protected void onResume() {
         super.onResume();
-        if (session != null && !current()) failure("配置已更改或等待超时，请重新识别。");
+        if (session != null && !session.closed && !current()) failure("配置已更改或等待超时，请重新识别。");
     }
     @Override public void finish() { if (session != null) session.closed = true; super.finish(); }
 
@@ -63,29 +107,54 @@ public final class LinkChoiceActivity extends ComponentActivity {
     }
     private void root() {
         if (!authorize()) return;
-        List<String> websites = new ArrayList<>(), downloads = new ArrayList<>();
-        for (String link : session.links) (RouteLink.validHttp(link) ? websites : downloads).add(link);
+        session.step = Step.ROOT;
+        List<String> websites = session.websites, downloads = session.downloads;
         if (!websites.isEmpty() && !downloads.isEmpty()) {
             DragMenuUi.showActions(this, "选择链接类型", List.of("网页链接（" + websites.size() + " 条）", "磁力与 ed2k（" + downloads.size() + " 条）"),
-                    index -> { if (!authorize()) return; if (index == 0) websites(websites); else downloads(downloads); });
-        } else if (!downloads.isEmpty()) downloads(downloads); else websites(websites);
+                    index -> { if (index == 0) websites(websites); else chooseDownloads(); });
+        } else if (!downloads.isEmpty()) chooseDownloads(); else websites(websites);
+    }
+    private void chooseDownloads() {
+        if (session.groups.isEmpty()) downloads(session.downloads);
+        else if (authorize()) showGroups();
     }
     private void websites(List<String> links) {
         if (!authorize()) return;
-        DragMenuUi.showActions(this, "选择要打开的网页", links, index -> { if (index >= 0 && index < links.size()) openSingle(links.get(index)); });
+        session.step = Step.WEBSITES;
+        if (session.webLabels.isEmpty()) {
+            session.routing = Routing.read(this);
+            String browser = session.shared ? new BrowserStore(this).selectedPackage() : "";
+            Map<String, String> names = new LinkedHashMap<>();
+            for (String link : links) {
+                var result = session.routing.plan(this, singleRequest(link));
+                String target = result.plan() == null ? "" : result.plan().targetPackage();
+                String cleaned = session.routing.cleanup().clean(link);
+                if ("no_match".equals(result.reason()) && !browser.isEmpty()
+                        && BrowserApps.viewIntent(this, cleaned, browser) != null) target = browser;
+                session.webTargets.add(target);
+                session.webLabels.add(link + "\n" + (target.isEmpty() ? "未匹配到唯一规则" : names.computeIfAbsent(target, this::appLabel)));
+                if (!link.equals(cleaned)) session.offerOriginal = true;
+            }
+        }
+        DragMenuUi.showWebLinks(this, session.webLabels, session.keepOriginal,
+                session.offerOriginal ? value -> session.keepOriginal = value : null,
+                index -> openSingle(links.get(index), session.webTargets.get(index)));
     }
     private void downloads(List<String> links) {
         if (!authorize()) return;
-        ConfigStore config = new ConfigStore(this);
-        boolean enabled = config.enabled(), nativeLinks = config.nativeEnabled(), cloudLinkHandoff = config.cloudLinkHandoffEnabled();
-        List<LinkRuleEntry> rules = new RuleRepository(this).effectiveRules();
-        Map<String, List<String>> groups = new LinkedHashMap<>();
+        session.groups.clear();
+        session.routing = Routing.read(this);
+        Map<String, List<String>> groups = session.groups;
         for (String link : links) {
-            LaunchPlanner.PlanningResult planned = LaunchPlanner.planWithRules(this, singleRequest(link),
-                    enabled, nativeLinks, cloudLinkHandoff, rules);
+            LaunchPlanner.PlanningResult planned = session.routing.plan(this, singleRequest(link));
             String key = planned.plan() == null ? "" : planned.plan().targetPackage();
             groups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(link);
         }
+        showGroups();
+    }
+    private void showGroups() {
+        session.step = Step.GROUPS;
+        Map<String, List<String>> groups = session.groups;
         List<String> targets = new ArrayList<>(groups.keySet());
         if (targets.size() == 1) { selectDownloads(groups.get(targets.get(0)), targets.get(0)); return; }
         List<String> labels = new ArrayList<>();
@@ -95,53 +164,80 @@ public final class LinkChoiceActivity extends ComponentActivity {
     }
     private void selectDownloads(List<String> links, String target) {
         if (!authorize()) return;
-        DragMenuUi.showSelection(this, "选择要添加的链接", "默认全选，可取消不需要的项目。目标：" + (target.isEmpty() ? "未匹配到唯一规则" : appLabel(target)),
-                links, true, "按规则添加", checked -> {
-                    if (!authorize()) return;
+        session.step = Step.SELECT;
+        session.target = target;
+        boolean[] checks = session.checks.computeIfAbsent(target, key -> {
+            boolean[] initial = new boolean[links.size()];
+            java.util.Arrays.fill(initial, true);
+            return initial;
+        });
+        DragMenuUi.showLinkSelection(this, "默认全选，可取消不需要的项目。目标：" + (target.isEmpty() ? "未匹配到唯一规则" : appLabel(target)),
+                links, checks, checked -> {
                     ArrayList<String> selected = new ArrayList<>();
-                    for (int i = 0; i < checked.length && i < links.size(); i++) if (checked[i]) selected.add(links.get(i));
+                    for (int i = 0; i < checked.length; i++) if (checked[i]) selected.add(links.get(i));
                     if (selected.isEmpty()) return;
-                    if (selected.size() == 1 && !target.isEmpty()) { openSingle(selected.get(0)); return; }
-                    session.selected = List.copyOf(selected); session.target = target;
+                    if (selected.size() == 1 && !target.isEmpty()) { openSingle(selected.get(0), target); return; }
+                    session.selected = List.copyOf(selected);
                     batchReady();
                 });
     }
     private void batchReady() {
-        if (!authorize()) return;
         if (!BatchLinks.supportedTarget(session.target)) {
-            DragMenuUi.showActions(this, "当前目标没有已验证的批量入口", List.of("复制已选链接\n共 " + session.selected.size() + " 条，保留完整内容", "返回链接选择"),
-                    index -> { if (!authorize()) return; if (index == 0) copySelected(); else root(); });
-            return;
-        }
-        LaunchPlanner.PlanningResult planned = LaunchPlanner.planWithReason(this, batchRequest());
-        if (planned.plan() == null) {
-            DragMenuUi.showActions(this, "本组链接无法一次交付", List.of("复制已选链接\n完整复制，不会截掉超出限制的链接", "返回链接选择"),
-                    index -> { if (!authorize()) return; if (index == 0) copySelected(); else root(); }); return;
-        }
-        openBatch();
+            if (!authorize()) return;
+            session.copyTitle = "当前目标没有已验证的批量入口";
+            showCopy();
+        } else openBatch();
+    }
+    private void showCopy() {
+        session.step = Step.COPY;
+        DragMenuUi.showActions(this, session.copyTitle, List.of("复制已选链接\n共 " + session.selected.size() + " 条，保留完整内容", "返回链接选择"),
+                index -> { if (index == 0) copySelected(); else root(); });
     }
     private void openBatch() {
-        if (!authorize()) return;
-        Bundle request = batchRequest(); LaunchPlanner.Plan fresh = LaunchPlanner.plan(this, request);
-        if (fresh == null || !fresh.targetPackage().equals(session.target)) {
-            failure("规则已不可用，请重新识别。"); return;
+        Bundle request = batchRequest();
+        LaunchPlanner.Plan plan = session.routing.plan(this, request).plan();
+        if (plan == null) {
+            if (!authorize()) return;
+            session.copyTitle = String.join("\n", session.selected).length() > BatchLinks.MAX_CHARS
+                    ? "已选链接超过 24 Ki 字符，请分批添加" : "本组链接无法一次交付";
+            showCopy();
+            return;
         }
-        open(request, fresh);
-    }
-    private void openSingle(String link) {
-        if (!authorize()) return;
-        Bundle request = singleRequest(link); LaunchPlanner.Plan plan = LaunchPlanner.plan(this, request);
-        if (plan == null) { failure("未找到可用且唯一的规则，请在模块内检查匹配条件。"); return; }
+        if (!plan.targetPackage().equals(session.target)) { failure("规则已不可用，请重新识别。"); return; }
         open(request, plan);
     }
-    private void open(Bundle request, LaunchPlanner.Plan plan) {
+    private void openSingle(String link, String target) {
+        Bundle request = singleRequest(link);
+        LaunchPlanner.PlanningResult result = session.routing.plan(this, request);
+        if (session.shared && "no_match".equals(result.reason()) && RouteLink.validHttp(link)) {
+            openBrowser(link, target);
+            return;
+        }
+        LaunchPlanner.Plan plan = result.plan();
+        if (plan == null || !plan.targetPackage().equals(target)) {
+            failure("未找到可用且唯一的规则，请在模块内检查匹配条件。"); return;
+        }
+        open(request, plan);
+    }
+    private void openBrowser(String link, String target) {
+        String url = session.keepOriginal ? link : session.routing.cleanup().clean(link);
+        Intent direct = BrowserApps.viewIntent(this, url, target);
         if (!authorize()) return;
+        if (direct == null || !target.equals(new BrowserStore(this).selectedPackage())) {
+            failure("未找到可用的默认浏览器，请检查浏览器设置。"); return;
+        }
+        try {
+            startActivity(direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+            finish();
+        } catch (RuntimeException unavailable) { failure("浏览器无法打开该链接。"); }
+    }
+    private void open(Bundle request, LaunchPlanner.Plan plan) {
         try {
             Intent ready = LaunchPlanner.directIfReady(this, plan);
             if (!authorize()) return;
             if (ready != null) startActivity(ready);
             else {
-                String token = BridgeProvider.issueDrag(this, request);
+                String token = BridgeProvider.issueChoice(request, session.identity);
                 if (token == null) { failure("无法创建流转请求，请重新识别。"); return; }
                 startActivity(new Intent(this, TransitActivity.class).putExtra("token", token));
             }
@@ -149,11 +245,22 @@ public final class LinkChoiceActivity extends ComponentActivity {
         } catch (RuntimeException unavailable) { failure("目标应用无法处理该链接，请检查应用和规则。"); }
     }
     private Bundle singleRequest(String link) {
-        Bundle request = new Bundle(); request.putString("url", link); request.putString("source", session.source); request.putBoolean("ephemeral", true); return request;
+        Bundle request = request();
+        request.putString("url", link);
+        return request;
     }
     private Bundle batchRequest() {
-        Bundle request = new Bundle(); request.putStringArrayList("links", new ArrayList<>(session.selected));
-        request.putString("source", session.source); request.putBoolean("ephemeral", true); return request;
+        Bundle request = request();
+        request.putStringArrayList("links", new ArrayList<>(session.selected));
+        return request;
+    }
+    private Bundle request() {
+        Bundle request = new Bundle();
+        request.putString("source", session.source);
+        request.putBoolean("ephemeral", true);
+        request.putBoolean("clipboard", session.clipboard);
+        request.putBoolean(LaunchPlanner.KEEP_ORIGINAL, session.keepOriginal);
+        return request;
     }
     private void copySelected() {
         if (!authorize()) return;
@@ -167,6 +274,8 @@ public final class LinkChoiceActivity extends ComponentActivity {
         catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) { return target; }
     }
     private void failure(String message) {
+        main.removeCallbacks(expire);
+        if (session != null) session.closed = true;
         DragMenuUi.showActions(this, message, List.of("关闭"), ignored -> finish());
     }
 }

@@ -3,6 +3,9 @@ package io.github.yudigaga.taplusbridge.runtime;
 import android.content.Context;
 import android.content.SharedPreferences;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.AppPolicies;
+import io.github.yudigaga.taplusbridge.config.AppPolicies.Overrides;
+import io.github.yudigaga.taplusbridge.browser.BrowserStore;
 import io.github.yudigaga.taplusbridge.config.DragSettings;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
@@ -321,9 +324,51 @@ public final class RuntimeSnapshotAndroidTest {
     }
     private JSONObject legacyConfiguration() throws Exception {
         JSONObject data=new JSONObject(RuntimeSnapshot.from(context));data.remove("routing_identity");
+        data.remove(AppPolicies.KEY);
         return data.put("schema",7)
                 .put("native",true).put("independent",false).put("mode","ROOT")
                 .put("rules",new org.json.JSONArray()).put(ConfigStore.CLOUD_LINK_HANDOFF_KEY,true);
+    }
+    @Test public void schemaEightAndPartialOverridesRetainCustomTimingAndIsolateSources() throws Exception {
+        config.setDragSettings(new DragSettings(true,"portal","share","lens","translate",false,List.of(),1350,2700));
+        String app = "com.example.reader", other = "com.example.other";
+        JSONObject old = new JSONObject(RuntimeSnapshot.from(context)).put("schema",8);
+        old.remove(AppPolicies.KEY);
+        RuntimeSnapshot migrated = RuntimeSnapshot.parse(old.toString());
+        assertEquals(1350,migrated.recognitionDelayFor(app));assertEquals(2700,migrated.dragDelayFor(app));
+        RuntimeSnapshot original = RuntimeSnapshot.current(context);
+        config.setAppPolicies(AppPolicies.empty().with(app,new Overrides(false,true,500,null)));
+        RuntimeSnapshot changed = RuntimeSnapshot.parse(RuntimeSnapshot.from(context));
+        assertNotEquals(original.identity,changed.identity);
+        assertTrue(changed.anyLinkProbe());assertTrue(changed.linkProbeFor(app));assertFalse(changed.linkProbeFor(other));
+        assertFalse(changed.channelsFor(app).enabled(RecognitionChannels.Channel.OCR));
+        assertTrue(changed.channelsFor(other).enabled(RecognitionChannels.Channel.OCR));
+        assertEquals(500,changed.recognitionDelayFor(app));assertEquals(2700,changed.dragDelayFor(app));
+        assertEquals(1350,changed.recognitionDelayFor(other));assertEquals(2700,changed.dragDelayFor(other));
+        assertFalse(changed.linkProbeFor(null));
+        config.setAppPolicies(config.appPolicies().with(app,new Overrides(null,null,null,null)));
+        assertEquals(original.identity,RuntimeSnapshot.current(context).identity);
+    }
+    @Test public void malformedPoliciesCannotEnableExtraSourcesOrInvalidTiming() throws Exception {
+        String app = "com.example.reader";
+        assertThrows(IllegalArgumentException.class,()->new Overrides(null,null,99,null));
+        assertThrows(IllegalArgumentException.class,()->new Overrides(null,null,null,10001));
+        assertThrows(IllegalArgumentException.class,()->AppPolicies.empty().with("*",new Overrides(true,null,null,null)));
+        config.setAppPolicies(AppPolicies.empty().with(app,new Overrides(false,true,500,null)));
+        JSONObject data = new JSONObject(RuntimeSnapshot.from(context));
+        JSONObject entries = data.getJSONObject(AppPolicies.KEY).getJSONObject("apps");
+        for(Object invalid: List.of("false",1,JSONObject.NULL)) {
+            entries.getJSONObject(app).put("linkProbe",invalid);
+            assertThrows(IllegalArgumentException.class,()->RuntimeSnapshot.parse(data.toString()));
+        }
+        data.remove(AppPolicies.KEY);
+        assertThrows(IllegalArgumentException.class,()->RuntimeSnapshot.parse(data.toString()));
+    }
+    @Test public void selectedBrowserInvalidatesExistingChoicesWithoutPublishingItsPackage() {
+        BrowserStore browsers = new BrowserStore(context);
+        assertRoutingIdentityChanges(()->assertTrue(browsers.save("com.example.privatebrowser")));
+        assertFalse(RuntimeSnapshot.from(context).contains("com.example.privatebrowser"));
+        assertRoutingIdentityChanges(()->assertTrue(browsers.save("")));
     }
     @Test public void allHistoricalSchemasKeepNormalConfigurationAndIgnoreRemovedRoutingChoices() throws Exception {
         for(int schema=1;schema<=7;schema++) {

@@ -6,11 +6,12 @@ import io.github.yudigaga.taplusbridge.hook.HostPolicy;
 
 /** Browser selection is private to the module and independent of gesture drafts. */
 public final class BrowserStore {
+    public static final String PREFS = "taplus_bridge_browser";
     private static final Object LOCK = new Object();
     private final SharedPreferences preferences;
 
     public BrowserStore(Context context) {
-        preferences = context.getSharedPreferences("taplus_bridge_browser", Context.MODE_PRIVATE);
+        preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
     public String selectedPackage() {

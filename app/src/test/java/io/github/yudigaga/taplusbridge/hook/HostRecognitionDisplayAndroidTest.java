@@ -198,6 +198,22 @@ public final class HostRecognitionDisplayAndroidTest {
         assertEquals(java.util.Set.of(first, second), destinations);
     }
 
+    @Test public void anAssistOnlyTitleCardRetainsItsAuthorizedExactAddress() throws Exception {
+        provider.browser = true;
+        String url = "https://ordinary.example/record?ref=a%2fb;source";
+        Object current = new Object();
+        Object other = new Object();
+        assertTrue(ScopeStructuredEvidence.deliver(current, new String[]{url}, () -> {
+            assertTrue(ScopeStructuredEvidence.take(other).isEmpty());
+            enhancer.replaceStructuredPreview(ScopeStructuredEvidence.take(current));
+        }));
+        assertTrue(enhancer.capturedLinks().isEmpty());
+        ArrayList<Object> cards = enhancer.merge(context, new ArrayList<>(), "com.example.reader");
+        assertEquals(1, cards.size());
+        assertEquals(url, ((FakeModel) cards.get(0)).detailUrl);
+        assertEquals(java.util.List.of(url), HostRecognitionEnhancer.linkCard(cards.get(0)).links());
+    }
+
     @Test public void browserSelectionChangesReplaceTheSameCardImmediatelyIncludingAnUnmatchedFirstBind() {
         Card card = new Card(context); FakeModel info = model("https://ordinary.example/article");
         enhancer.bindRecommendation(card, info, null);
@@ -369,6 +385,18 @@ public final class HostRecognitionDisplayAndroidTest {
                     response.putParcelable("icon", icon);
                 }
                 return response;
+            }
+            if ("resolve_batch".equals(method)) {
+                Bundle result = new Bundle(), targets = new Bundle();
+                ArrayList<Bundle> rows = new ArrayList<>();
+                for (String url : extras.getStringArrayList("links")) {
+                    Bundle single = new Bundle(extras); single.putString("url",url);
+                    Bundle item = call("resolve",null,single);
+                    if (item != null) targets.putBundle(item.getString("target"),item);
+                    rows.add(item == null ? Bundle.EMPTY : item);
+                }
+                result.putParcelableArrayList("results",rows); result.putBundle("targets",targets);
+                return result;
             }
             if (!"resolve".equals(method) || extras == null) return null;
             resolveCalls++;

@@ -67,6 +67,7 @@ public final class SettingsControllerAndroidTest {
         context.getSharedPreferences("config", Context.MODE_PRIVATE).edit().clear().putInt("seed_version", 2).commit();
         context.getSharedPreferences("capture", Context.MODE_PRIVATE).edit().clear().commit();
         context.getSharedPreferences("status", Context.MODE_PRIVATE).edit().clear().commit();
+        context.getSharedPreferences("taplus_bridge_browser", Context.MODE_PRIVATE).edit().clear().commit();
         context.getSharedPreferences(RuleRepository.PREFS, Context.MODE_PRIVATE).edit().clear().commit();
         config = new ConfigStore(context);
         config.saveRules(new ArrayList<>());
@@ -374,6 +375,57 @@ public final class SettingsControllerAndroidTest {
         assertTrue(controller.ruleEntries().stream().anyMatch(rule -> BILI.equals(rule.targetPackage)));
         assertFalse(controller.rules().stream().anyMatch(rule -> "future.example".equals(rule.host())));
     }
+    @Test public void previewShowsSourcePermissionIndependentlyOfTheMatchingRule() {
+        install(BILI, "哔哩哔哩", true);
+        controller.saveRule(-1, "www.bilibili.com", BILI, WECHAT, false, false);
+        assertTrue(controller.matchPreview(URL, WECHAT).sourceStatus.contains("沿用宿主"));
+        config.saveSourceScope(io.github.yudigaga.taplusbridge.config.SourceScopePolicy.Mode.BLACKLIST,
+                List.of(WECHAT), List.of());
+        SettingsController.Preview blocked = controller.matchPreview(URL, WECHAT);
+        assertTrue(blocked.sourceStatus.contains("禁止触发"));
+        assertEquals(BILI, blocked.targetPackage);
+        assertEquals("www.bilibili.com", blocked.entry.host);
+        config.saveSourceScope(io.github.yudigaga.taplusbridge.config.SourceScopePolicy.Mode.WHITELIST,
+                List.of(), List.of(WECHAT));
+        assertTrue(controller.matchPreview(URL, WECHAT).sourceStatus.contains("允许触发"));
+        assertTrue(controller.matchPreview(URL, "").sourceStatus.contains("未指定"));
+        controller.setQueryCleanup(io.github.yudigaga.taplusbridge.config.QueryCleanup.fromEditor(true, "www.bilibili.com spm"));
+        assertEquals(URL + "?p=%2B#x", controller.matchPreview(URL + "?spm=9&p=%2B#x", WECHAT).convertedUrl);
+        new io.github.yudigaga.taplusbridge.browser.BrowserStore(context).save("com.example.missing");
+        assertTrue(controller.matchPreview("https://other.example/", WECHAT).detail.contains("已选浏览器当前不可用"));
+    }
+
+    @Test public void importPreviewsDuplicatesAndConflictsBeforeCommitAndRejectsStaleConfirmation() throws Exception {
+        String first = "{\"host\":\"example.com\",\"package\":\"com.example.a\"}";
+        String second = "{\"host\":\"example.com\",\"package\":\"com.example.b\"}";
+        String scoped = "{\"sourcePackage\":\"com.example.reader\",\"host\":\"example.com\",\"package\":\"com.example.c\"}";
+        String file = "{\"format\":\"icebridge-rules\",\"version\":1,\"rules\":[" +
+                String.join(",", first, second, second, scoped) + "]}";
+        controller.saveRule(-1, "example.com", "com.example.a", "*", false, false);
+        var preview = controller.previewRules(file);
+        assertEquals(2, preview.additions().size());
+        assertEquals(2, preview.duplicates().size());
+        assertEquals(1, preview.conflicts().size());
+        assertTrue(preview.conflicts().get(0).contains("com.example.a"));
+        assertTrue(preview.conflicts().get(0).contains("com.example.b"));
+        assertEquals(1, controller.manualRuleEntries().size());
+        controller.saveRule(-1, "other.example", "com.example.b", "*", false, false);
+        assertThrows(IllegalStateException.class, () -> controller.confirmRules(preview));
+        assertEquals(2, controller.manualRuleEntries().size());
+        assertEquals(2, controller.confirmRules(controller.previewRules(file)));
+        assertEquals(4, controller.manualRuleEntries().size());
+    }
+
+    @Test public void pastedEd2kPreviewUsesTheSameEscapingAsRecognition() {
+        String target = "com.ylmf.androidclient";
+        install(target, "115", true);
+        controller.saveRule(-1, "ed2k:", target, "*", false, true);
+        String address = "ed2k://|file|www.example.org@【中文%20文件】.zip|12172173747|0123456789abcdef0123456789abcdef|/";
+        var preview = controller.matchPreview(address.replace("www.", "www\\.").replace("%20", " ") + "\\", "");
+        assertEquals(SettingsController.PreviewStatus.MATCHED, preview.status);
+        assertEquals(address, preview.convertedUrl);
+    }
+
     @Test public void previewDistinguishesConflictsInsteadOfPretendingToUseOriginalBrowser() {
         install(BILI, "哔哩哔哩", true); install("com.example.other", "另一目标", true);
         controller.saveRule(-1, "www.bilibili.com", BILI, "*", false, true);

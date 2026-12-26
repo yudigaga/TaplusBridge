@@ -29,6 +29,7 @@ final class TicketStore {
             String token = Base64.encodeToString(bytes, Base64.NO_WRAP | Base64.URL_SAFE | Base64.NO_PADDING);
             try {
                 JSONObject item = new JSONObject(); item.put("issued", now);
+                item.put("route_identity", request.getString("route_identity"));
                 if (request.containsKey(BatchLinks.LINKS_KEY)) {
                     if (request.containsKey("url") || request.containsKey("candidate")) return null;
                     item.put(BatchLinks.LINKS_KEY, new JSONArray(BatchLinks.normalize(request.get(BatchLinks.LINKS_KEY))));
@@ -38,6 +39,7 @@ final class TicketStore {
                 if (original != null) item.put("original", original.toUri(0));
                 if (candidate != null) item.put("candidate", candidate.toUri(0));
                 item.put("url", request.getString("url")); item.put("source", request.getString("source"));
+                if (request.getBoolean(LaunchPlanner.KEEP_ORIGINAL)) item.put(LaunchPlanner.KEEP_ORIGINAL, true);
                 if (!edit.putString(token, item.toString()).commit()) return null;
                 return token;
             } catch (Exception e) { return null; }
@@ -56,6 +58,8 @@ final class TicketStore {
             JSONObject item = new JSONObject(raw);
             if (!TicketPolicy.live(item.getLong("issued"), now)) return null;
             Bundle request = new Bundle();
+            if (item.has("route_identity")) request.putString("route_identity", item.getString("route_identity"));
+            if (item.optBoolean(LaunchPlanner.KEEP_ORIGINAL)) request.putBoolean(LaunchPlanner.KEEP_ORIGINAL, true);
             if (item.has("original")) request.putParcelable("original", Intent.parseUri(item.getString("original"), 0));
             if (item.has("candidate")) request.putParcelable("candidate", Intent.parseUri(item.getString("candidate"), 0));
             if (item.has("url")) request.putString("url", item.getString("url"));

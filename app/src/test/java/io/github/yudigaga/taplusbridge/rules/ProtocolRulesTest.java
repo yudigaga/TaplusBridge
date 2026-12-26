@@ -39,6 +39,10 @@ public final class ProtocolRulesTest {
     }
 
     @Test public void previewUsesProtocolKeyRatherThanTrackerHostOrEd2kFilename() {
+        String pasted = ED2K.replace("One", "www\\.example.org@【中文 示例】.One") + "\\";
+        assertEquals("ed2k:", RuleEditorValidation.previewHost("*", pasted));
+        assertEquals(List.of("ed2k:"), RuleSchema.normalizeUserHosts(pasted));
+        assertTrue(RuleEditorValidation.validate("*", TARGET, pasted, "none", "").isValid());
         assertEquals("magnet:", RuleEditorValidation.previewHost("*", MAGNET + "&tr=https://tracker.example/announce"));
         assertEquals("ed2k:", RuleEditorValidation.previewHost("com.example.source", ED2K));
     }

@@ -272,7 +272,7 @@ final class HostLongPressDrag {
                 adoptNativeContent(current, result, resolved);
                 return false;
             }
-            RecognitionChannels channels = RecognitionPolicy.read(context);
+            RecognitionChannels channels = RecognitionPolicy.read(context, source);
             String text = withRecognizedLinks(RecognitionPolicy.nativeText(result, channels),
                     HostRecognitionEnhancer.catcherLinks(result, channels));
             Bitmap bitmap = nativeBitmap(result);
@@ -489,7 +489,7 @@ final class HostLongPressDrag {
     private synchronized void adoptNativeContent(Held held, Object result, Bitmap resolved) {
         if (held.imported) return;
         try {
-            RecognitionChannels channels = RecognitionPolicy.read(held.context);
+            RecognitionChannels channels = RecognitionPolicy.read(held.context, held.source);
             String nextText = withRecognizedLinks(RecognitionPolicy.nativeText(result, channels),
                     HostRecognitionEnhancer.catcherLinks(result, channels));
             if (!channels.enabled(Channel.NATIVE)) held.canonicalPayload = true;
@@ -540,7 +540,7 @@ final class HostLongPressDrag {
     private synchronized void applySourceText(Held held, Bundle response) {
         if (held.imported || response == null || !(response.get("source_text") instanceof String next)
                 || !ScopeCapturePayload.validContent(next) || held.text != null && held.text.contains(next)
-                || !RecognitionPolicy.read(held.context).enabled(Channel.ASSIST)) return;
+                || !RecognitionPolicy.read(held.context, held.source).enabled(Channel.ASSIST)) return;
         if (held.text == null || held.text.isBlank()) held.text = next;
         else {
             String merged = withRecognizedLinks(held.text, LinkExtractor.extract(next));

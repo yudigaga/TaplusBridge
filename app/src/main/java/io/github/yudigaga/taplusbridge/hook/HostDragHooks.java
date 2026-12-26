@@ -52,7 +52,7 @@ public final class HostDragHooks {
     private static final class Pending {
         final long generation, deadline, beganAt = SystemClock.elapsedRealtime();
         final Object result;
-        final String token, action;
+        final String token, action, source;
         final boolean recognition, image, preserveNative;
         long recognitionEpoch = -1;
         String recognizedText = "";
@@ -65,9 +65,9 @@ public final class HostDragHooks {
         long policyTotalMillis;
         String lastPolicyIdentity = "", lastPolicyStatus = "";
         boolean stepPolicyLogged, snapshotPolicyLogged;
-        Pending(long generation, Object result, String token, String action, boolean recognition,
+        Pending(long generation, Object result, String token, String action, String source, boolean recognition,
                 boolean image, boolean preserveNative, long deadline) {
-            this.generation = generation; this.result = result; this.token = token; this.action = action;
+            this.generation = generation; this.result = result; this.token = token; this.action = action; this.source = source;
             this.recognition = recognition; this.image = image; this.preserveNative = preserveNative; this.deadline = deadline;
         }
     }
@@ -239,7 +239,7 @@ public final class HostDragHooks {
             var info = context.getPackageManager().getPackageInfo(source, 0);
             var metrics = context.getResources().getDisplayMetrics();
             Bundle nativeData = new Bundle(data);
-            Object acceptedNative = RecognitionPolicy.current(context).disabled(Channel.NATIVE) ? null : nativeResult;
+            Object acceptedNative = RecognitionPolicy.current(context, source).disabled(Channel.NATIVE) ? null : nativeResult;
             Object result = acceptedNative == null ? payloads.create(nativeData, token, (int) info.getLongVersionCode(),
                     metrics.widthPixels, metrics.heightPixels, image) : null;
             Bitmap ready = image;
@@ -267,7 +267,7 @@ public final class HostDragHooks {
                         if (!reuse && ready != null) ready.recycle();
                     } else cancelNative(service);
                     Object selected = target;
-                    Pending next = new Pending(epoch, selected, token, action, recognitionMode,
+                    Pending next = new Pending(epoch, selected, token, action, source, recognitionMode,
                             ready != null, preserveNative, SystemClock.elapsedRealtime() + 20_000);
                     next.trace = trace;
                     pending = next;
@@ -503,7 +503,7 @@ public final class HostDragHooks {
     }
 
     private RecognitionPolicy.State readPolicy(Context context, Pending next, String phase) {
-        RecognitionPolicy.State state = RecognitionPolicy.current(context); observePolicy(next, phase, state); return state;
+        RecognitionPolicy.State state = RecognitionPolicy.current(context, next.source); observePolicy(next, phase, state); return state;
     }
 
     private void observePolicy(Pending next, String phase, RecognitionPolicy.State state) {

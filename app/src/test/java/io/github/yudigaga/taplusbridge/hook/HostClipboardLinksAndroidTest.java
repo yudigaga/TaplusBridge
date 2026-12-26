@@ -36,6 +36,12 @@ public final class HostClipboardLinksAndroidTest {
         PreviewProvider provider = Robolectric.buildContentProvider(PreviewProvider.class).create(BridgeContract.AUTHORITY).get();
         ShadowContentResolver.registerProviderInternal(BridgeContract.AUTHORITY, provider);
     }
+    @Test public void clipboardKeepsEncodedAndPastedFileNamesEquivalent() {
+        String file = "ed2k://|file|www.example.org@【中文%20示例】.zip|12172173747|0123456789abcdef0123456789abcdef|/";
+        helper.begin(service, file.replace("www.", "www\\.").replace("%20", " ") + "\\\r\n" + file);
+        assertEquals(List.of(file), helper.links());
+    }
+
     @Test public void clipboardTextAndProtocolCaptureAreIndependentAndReplaceThePreviousClipboardSession() {
         helper.begin(service, WEB + "\n" + MAGNET);
         assertEquals(List.of(WEB, MAGNET), helper.links());
@@ -109,6 +115,15 @@ public final class HostClipboardLinksAndroidTest {
         assertEquals(List.of(stock), helper.ner(RuntimeEnvironment.getApplication(), WEB, 3, List.of(stock)));
         assertEquals(List.of(stock), helper.ner(RuntimeEnvironment.getApplication(), MAGNET, 2, List.of(stock)));
     }
+    @Test public void everyMatchedClipboardLinkHasALocalPreviewBeforeNerIsSuppressed() {
+        host.content = WEB + "\n" + MAGNET;
+        helper.begin(service, host.content);
+        assertTrue(helper.ner(RuntimeEnvironment.getApplication(), host.content, 2, List.of(new Object())).isEmpty());
+        helper.shown(view);
+        assertEquals(1, host.replacements.size());
+        assertEquals(List.of(WEB, MAGNET), HostRecognitionEnhancer.batchLinks(host.replacements.get(0).get(0)));
+    }
+
     @Test public void unconfiguredLinksInMixedClipboardKeepTheStockNerFallback() {
         String mixed = WEB + "\nhttps://unmatched.example/link";
         Object stock = new Object();
@@ -162,6 +177,20 @@ public final class HostClipboardLinksAndroidTest {
     public static final class PreviewProvider extends ContentProvider {
         @Override public boolean onCreate() { return true; }
         @Override public Bundle call(String method, String arg, Bundle input) {
+            if (BridgeContract.RESOLVE_BATCH.equals(method)) {
+                assertNull(input.getString("source"));
+                assertTrue(input.getBoolean("clipboard"));
+                Bundle response = new Bundle(), targets = new Bundle();
+                ArrayList<Bundle> rows = new ArrayList<>();
+                for (String url : input.getStringArrayList("links")) {
+                    Bundle single = new Bundle(input); single.putString("url", url);
+                    Bundle match = call("resolve", null, single);
+                    if (match != null) targets.putBundle(match.getString("target"), match);
+                    rows.add(match == null ? Bundle.EMPTY : match);
+                }
+                response.putBundle("targets", targets); response.putParcelableArrayList("results", rows);
+                return response;
+            }
             if (!"resolve".equals(method) || input == null) return null;
             assertNull("Clipboard must not inherit a long-press source", input.getString("source"));
             if (input.getString("url", "").contains("unmatched.example")) return null;

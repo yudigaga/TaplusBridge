@@ -89,6 +89,18 @@ public final class SelectionActionsAndroidTest {
         assertEquals("https://example.com/path", context.last.getDataString()); assertNull(context.last.getExtras());
         context.reject = true; assertTrue(wrapped.onActionItemClicked(mode, item)); assertNull(original.clicked);
     }
+    @Test public void browserCleansSelectedLinkLocallyAndLeavesSelectionUntouched() {
+        String url = "https://www.youtube.com/watch?v=1&si=2&utm_source=feed#part";
+        Bundle data = projection(); data.putByteArray("browser_cleanup", new byte[0]);
+        selected(url, 0, url.length());
+        ActionMode.Callback wrapped = wrap(SelectionTargets.parse(data));
+        wrapped.onCreateActionMode(mode, mode.menu);
+        assertTrue(wrapped.onActionItemClicked(mode, mode.menu.getItem(1)));
+        assertEquals("https://www.youtube.com/watch?v=1#part", context.last.getDataString());
+        assertNull(context.last.getExtras());
+        assertEquals(url, text.getText().toString());
+        assertEquals(url, targets().browserIntent(url).getDataString());
+    }
     @Test public void ordinaryWordsAndUnknownClickableSpansNeverBecomeBrowserActions() {
         SpannableString words = new SpannableString("ordinary words");
         words.setSpan(new ClickableSpan() { @Override public void onClick(View view) { fail("Unknown span ran"); } }, 0, words.length(), 0);
@@ -122,6 +134,9 @@ public final class SelectionActionsAndroidTest {
         Bundle malicious = projection(); malicious.putString("apiKey", "secret"); assertNull(SelectionTargets.parse(malicious));
         malicious = projection(); malicious.putString("translation_action", Intent.ACTION_VIEW); assertNull(SelectionTargets.parse(malicious));
         malicious = projection(); malicious.putParcelable("browser_icon", Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)); assertNull(SelectionTargets.parse(malicious));
+        malicious = projection(); malicious.putString("browser_cleanup", "invalid"); assertNull(SelectionTargets.parse(malicious));
+        malicious = projection(); malicious.putByteArray("browser_cleanup", new byte[31]); assertNull(SelectionTargets.parse(malicious));
+        malicious = projection(); malicious.putByteArray("browser_cleanup", new byte[8193 * 32]); assertNull(SelectionTargets.parse(malicious));
         MenuItem item = mode.menu.add("翻译"); ActionMode.Callback wrapped = wrap(null); wrapped.onCreateActionMode(mode, mode.menu);
         assertEquals("翻译", item.getTitle()); assertEquals(1, mode.menu.size());
     }

@@ -78,6 +78,7 @@ final class ActionTargets {
             url = "mibrowser".equals(data.getScheme()) ? data.getQueryParameter("web_url") : data.toString();
         }
         if (!RouteLink.validHttp(url)) return null;
+        if (!request.getBoolean(LaunchPlanner.KEEP_ORIGINAL)) url = new ConfigStore(context).queryCleanup().clean(url);
         @SuppressWarnings("deprecation") Intent candidate = request.getParcelable("candidate");
         if (!browserCandidate(context, candidate)) return null;
         String target = new BrowserStore(context).selectedPackage();

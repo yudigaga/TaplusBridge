@@ -110,7 +110,15 @@ public final class LinkChoiceActivityAndroidTest {
         handler.activityInfo.applicationInfo = context.getPackageManager().getApplicationInfo(TARGET, 0);
         ((ShadowPackageManager) Shadow.extract(context.getPackageManager())).addResolveInfoForIntent(plan.target(), handler);
         try (ActivityController<LinkChoiceActivity> controller = open()) {
-            LinkChoiceActivity activity = controller.get(); choose(activity); invoke(activity, "batchReady");
+            LinkChoiceActivity activity = controller.get(); choose(activity);
+            try (RuleReadCounter reads = new RuleReadCounter(context)) {
+                invoke(activity, "batchReady");
+                // Only the live identity check reads preferences. The plan reuses the group configuration.
+                assertEquals(3, reads.ruleSnapshots());
+                assertEquals(1, reads.switchReads("enabled"));
+                assertEquals(1, reads.switchReads("native"));
+                assertEquals(1, reads.switchReads(ConfigStore.CLOUD_LINK_HANDOFF_KEY));
+            }
             ShadowActivity shadow = Shadow.extract(activity); Intent opened = shadow.getNextStartedActivity(); assertNotNull(opened);
             assertEquals(TARGET, opened.getPackage()); assertEquals(Intent.ACTION_VIEW, opened.getAction());
             assertTrue(plan.target().filterEquals(opened));

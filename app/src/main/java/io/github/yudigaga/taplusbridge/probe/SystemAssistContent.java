@@ -14,6 +14,7 @@ import io.github.yudigaga.taplusbridge.BuildConfig;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
 import io.github.yudigaga.taplusbridge.hook.ScopeCapturePayload;
 import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
+import io.github.yudigaga.taplusbridge.recognition.RecognitionReport;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -31,26 +32,31 @@ import java.util.function.Supplier;
 
 /** Optional framework assist data for one already qualified source gesture; never injects input. */
 public final class SystemAssistContent {
-    static final int MAX_TEXT = 131072, MAX_LINKS = 8;
+    static final int MAX_TEXT = 131072, MAX_LINKS = ScopeCapturePayload.MAX_STRUCTURED_URLS;
     static final long RESPONSE_TIMEOUT = 2000, RESULT_TTL = 30000;
 
-    public record Result(String text, List<String> links) {
+    public record Result(String text, List<String> structuredLinks) {
         public static final Result EMPTY = new Result("", List.of());
         public Result {
             text = bounded(text == null ? "" : text.trim(), MAX_TEXT);
             LinkedHashSet<String> accepted = new LinkedHashSet<>();
-            if (links != null) for (String link : links) {
+            if (structuredLinks != null) for (String link : structuredLinks) {
                 if (ScopeCapturePayload.validTextUrl(link)) accepted.add(link);
                 if (accepted.size() >= MAX_LINKS) break;
             }
+            structuredLinks = List.copyOf(accepted);
+        }
+        public List<String> links() {
+            LinkedHashSet<String> accepted = new LinkedHashSet<>(structuredLinks);
             for (String link : LinkExtractor.extract(text)) {
                 if (accepted.size() >= MAX_LINKS) break;
                 if (ScopeCapturePayload.validTextUrl(link)) accepted.add(link);
             }
-            links = List.copyOf(accepted);
+            return List.copyOf(accepted);
         }
         public String deliveryText() {
             String body = text, tail = "";
+            List<String> links = links();
             // Reserving a hidden href can trim a visible URL; recompute exact URL de-duplication.
             for (int pass = 0; pass <= MAX_LINKS; pass++) {
                 List<String> visible = LinkExtractor.extract(body);
@@ -81,7 +87,7 @@ public final class SystemAssistContent {
         boolean request(ScopeCaptureWindow.Snapshot target, Consumer<Bundle> receiver) throws ReflectiveOperationException;
     }
     interface WindowCheck { void validate(ScopeCaptureWindow.Snapshot target) throws ReflectiveOperationException; }
-    interface Extractor { Result extract(AssistStructure structure, ScopeCaptureWindow.Snapshot target); }
+    interface Extractor { AssistContentExtractor.Extraction extract(AssistStructure structure, ScopeCaptureWindow.Snapshot target); }
 
     private static final class Run {
         final ScopeCaptureWindow.Snapshot target;
@@ -106,6 +112,7 @@ public final class SystemAssistContent {
     private final Extractor extractor;
     private final Executor reader;
     private final Consumer<String> logger;
+    private Supplier<Context> reportContext;
     private final PhysicalTouchState physical;
     private final Object lock = new Object();
     private Run active;
@@ -120,6 +127,7 @@ public final class SystemAssistContent {
                                PhysicalTouchState physical) {
         this(worker, current, target -> validateWindow(context.get(), atms.get(), windows, target),
                 reflectedBackend(atms, windows, logger), AssistContentExtractor::extract, boundedReader(), logger, physical);
+        reportContext = context;
     }
 
     SystemAssistContent(Handler worker, Supplier<RuntimeSnapshot> current, WindowCheck check, Backend backend,
@@ -248,9 +256,10 @@ public final class SystemAssistContent {
                             || !run.target.activity.equals(component.getClassName())) {
                         finish(run, Result.EMPTY, "identity_changed"); return;
                     }
-                    Result result = extractor.extract(structure, run.target);
+                    AssistContentExtractor.Extraction extraction = extractor.extract(structure, run.target);
                     check.validate(run.target);
-                    finish(run, result == null ? Result.EMPTY : result, "received");
+                    finish(run, extraction == null ? Result.EMPTY : extraction.result(), "received",
+                            extraction == null ? null : extraction.emptyReason());
                 } catch (ReflectiveOperationException | RuntimeException invalid) { finish(run, Result.EMPTY, "unavailable"); }
             });
         } catch (RuntimeException busy) { finish(run, Result.EMPTY, "reader_busy"); }
@@ -267,13 +276,54 @@ public final class SystemAssistContent {
         }
     }
     private void finish(Run run, Result result, String stage) {
+        finish(run, result, stage, null);
+    }
+
+    private void finish(Run run, Result result, String stage, AssistContentExtractor.EmptyReason emptyReason) {
+        String evidence = null;
+        int failure = 0;
         synchronized (lock) {
             if (active != run || run.complete) return;
-            if (!live(run) && !"timeout".equals(stage)) result = Result.EMPTY;
-            if ("received".equals(stage) && result.deliveryText().isBlank() && result.links().isEmpty()) stage = "empty";
+            boolean current = live(run);
+            if (!current && !"timeout".equals(stage)) result = Result.EMPTY;
+            if ("received".equals(stage)) {
+                boolean hasUrl = !result.links().isEmpty();
+                boolean hasContent = !result.text().isBlank() || hasUrl;
+                if (!hasContent) stage = "empty";
+                if (current) {
+                    evidence = selectionEvidence("assist_selection", result, hasContent, hasUrl);
+                    if (!hasContent) {
+                        if (emptyReason == null) emptyReason = AssistContentExtractor.EmptyReason.NO_USABLE_SELECTION;
+                        evidence += " empty_reason=" + emptyReason.code;
+                    }
+                }
+            } else if (current && "empty".equals(stage)) {
+                evidence = selectionEvidence("assist_no_structure", result, false, false);
+            }
+            if (current && "empty".equals(stage)) {
+                failure = emptyReason == null ? RecognitionReport.NO_STRUCTURE : switch (emptyReason) {
+                    case WINDOW_UNAVAILABLE -> RecognitionReport.WINDOW;
+                    case PADDING_LINK_SUPPRESSED -> RecognitionReport.GAP;
+                    case NO_USABLE_SELECTION -> RecognitionReport.NO_SELECTION;
+                };
+            } else if (current && "unavailable".equals(stage)) failure = RecognitionReport.NO_STRUCTURE;
+            else if ("timeout".equals(stage) && run.notRevoked.getAsBoolean()) failure = RecognitionReport.TIMEOUT;
             run.complete = true; run.result = result;
         }
         log(stage);
+        if (evidence != null) logger.accept(evidence);
+        if (failure != 0 && reportContext != null) {
+            RecognitionReport.send(reportContext.get(), "assist_diagnostic",
+                    RecognitionReport.event(run.began, RecognitionReport.ASSIST, 0, failure));
+        }
+    }
+
+    private static String selectionEvidence(String source, Result result, boolean hasContent, boolean hasUrl) {
+        String acquired = result.text().isBlank() ? "unknown" : Integer.toString(result.text().length());
+        return "recognition pick_evidence source=" + source + " acquired_chars=" + acquired
+                + " visible_chars=unknown full_chars=unknown"
+                + " input_url=" + (hasContent ? Boolean.toString(hasUrl) : "unknown")
+                + " structured_url=" + (hasContent ? Boolean.toString(!result.structuredLinks().isEmpty()) : "unknown");
     }
     private boolean live(Run run) {
         long now = SystemClock.elapsedRealtime();

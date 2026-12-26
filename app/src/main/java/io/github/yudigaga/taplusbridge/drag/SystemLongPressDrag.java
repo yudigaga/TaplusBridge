@@ -239,7 +239,7 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
                 long nowElapsed = SystemClock.elapsedRealtime(), nowUptime = SystemClock.uptimeMillis();
                 long began = nowElapsed - Math.max(0, nowUptime - down);
                 var stages = LongPressStageSchedule.fromDown(began, timeout,
-                        config.drag.recognitionDelayMillis, config.drag.dragDelayMillis);
+                        config.recognitionDelayFor(target.source), config.dragDelayFor(target.source));
                 replaceCurrent(new Run(target, config, new LongPressDirection(down, device, x, y, timeout, slop, threshold),
                         began, stages, Math.max(slop * 2, 24 * metrics.density), slop,
                         metrics.widthPixels, metrics.heightPixels, metrics.density));
@@ -421,7 +421,7 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
     @Override public synchronized Bundle requestLink(Bundle request, RuntimeSnapshot config) {
         Run run = current;
         if (request == null || request.size() != 1 || !(request.get("token") instanceof String token)
-                || run == null || !token.equals(run.token) || !valid(run, config) || !config.scopeLinkProbe
+                || run == null || !token.equals(run.token) || !valid(run, config) || !config.linkProbeFor(run.target.source)
                 || !run.gesture.released() || run.direction() == null || run.linkRequested || cardLinks == null
                 || run.sourceMovedBeforeTransfer
                 || run.nativeUrlAvailable || io.github.yudigaga.taplusbridge.recognition.RouteLink.valid(run.cardLink)
@@ -646,7 +646,7 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
         result.putLong("native_at", run.stages.nativeAt());
         result.putLong("recognition_at", run.stages.recognitionAt());
         result.putLong("drag_at", run.stages.dragAt());
-        result.putBoolean("link_probe", run.config.scopeLinkProbe);
+        result.putBoolean("link_probe", run.config.linkProbeFor(run.target.source));
         result.putBoolean("link_complete", run.linkComplete);
         return result;
     }

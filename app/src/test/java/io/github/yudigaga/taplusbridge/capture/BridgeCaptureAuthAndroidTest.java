@@ -8,6 +8,9 @@ import android.os.Process;
 import android.os.SystemClock;
 import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
 import io.github.yudigaga.taplusbridge.bridge.BridgeProvider;
+import io.github.yudigaga.taplusbridge.config.AppPolicies;
+import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
+import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import org.junit.After;
 import org.junit.Before;
@@ -119,6 +122,34 @@ public final class BridgeCaptureAuthAndroidTest {
         Bundle response = provider.call("capture_arm", null, armRequest());
         assertNull(response.getString("nonce"));
         assertEquals("unsupported_host", response.getString("reason"));
+    }
+
+    @Test public void scopedOverridesFollowSourceThroughProviderAndArmedProbe() {
+        ConfigStore config = new ConfigStore(context);
+        config.setAppPolicies(AppPolicies.empty().with(CaptureLease.WECHAT,
+                new AppPolicies.Overrides(false, true, 500, 600)));
+        ShadowBinder.setCallingUid(hostUid);
+        Bundle first = armRequest(), second = new Bundle();
+        second.putString("source", "com.tencent.mobileqq");
+        assertTrue(provider.call("capture_available", null, first).getBoolean("enabled"));
+        assertFalse(provider.call("capture_available", null, second).getBoolean("enabled"));
+        assertEquals(500, provider.call("capture_available", null, first).getInt("recognition_delay"));
+        assertEquals(2000, provider.call("capture_available", null, second).getInt("recognition_delay"));
+        assertFalse(RecognitionChannels.parse(provider.call("recognition_channels", null, first)
+                .getString("channels")).enabled(RecognitionChannels.Channel.OCR));
+        assertTrue(RecognitionChannels.parse(provider.call("recognition_channels", null, second)
+                .getString("channels")).enabled(RecognitionChannels.Channel.OCR));
+        Bundle request = provider.call("probe_arm", null, first);
+        assertTrue(CaptureBroker.validNonce(request.getString("nonce")));
+        ShadowBinder.setCallingUid(1000);
+        assertFalse(provider.call("capture_take", null, request).isEmpty());
+        assertTrue(provider.call("probe_valid", null, request).getBoolean("enabled"));
+        assertTrue(config.saveSourceScope(SourceScopePolicy.Mode.BLACKLIST,
+                java.util.List.of(CaptureLease.WECHAT), java.util.List.of()));
+        assertFalse(provider.call("probe_valid", null, request).getBoolean("enabled"));
+        ShadowBinder.setCallingUid(hostUid);
+        assertFalse(provider.call("capture_available", null, first).getBoolean("enabled"));
+        assertNull(provider.call("probe_arm", null, first).getString("nonce"));
     }
 
     @Test public void disabledSupplementalTapDeclinesProbeButKeepsManualObservation() {

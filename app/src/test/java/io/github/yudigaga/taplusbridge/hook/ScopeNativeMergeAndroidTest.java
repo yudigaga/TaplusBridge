@@ -16,6 +16,18 @@ import static org.junit.Assert.*;
 public final class ScopeNativeMergeAndroidTest {
     private static final String SOURCE = "com.example.source", IDENTITY = "configuration_identity_1";
 
+    @Test public void structuredDeliveryReportsConsumptionOnlyByTheExactResult() throws Exception {
+        Object result = new Object(), other = new Object();
+        String[] links = {"https://example.invalid/fixture"};
+        assertFalse(ScopeStructuredEvidence.deliver(result, links, () ->
+                assertTrue(ScopeStructuredEvidence.take(other).isEmpty())));
+        assertTrue(ScopeStructuredEvidence.deliver(result, links, () ->
+                assertEquals(List.of(links[0]), ScopeStructuredEvidence.take(result))));
+        assertFalse(ScopeStructuredEvidence.deliver(result, new String[0], () ->
+                assertTrue(ScopeStructuredEvidence.take(result).isEmpty())));
+        assertTrue(ScopeStructuredEvidence.take(result).isEmpty());
+    }
+
     @Test public void matchingTextAndImageAreTakenTogetherOnlyOnceAtInclusiveGestureBounds() {
         var pending = new HostScopeCaptureHooks.PendingNative();
         Object text = new Object(), image = new Object();

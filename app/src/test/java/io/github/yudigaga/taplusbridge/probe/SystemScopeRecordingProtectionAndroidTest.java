@@ -463,7 +463,10 @@ public final class SystemScopeRecordingProtectionAndroidTest {
             Handler worker = ReflectionHelpers.getField(f, "worker");
             var content = new SystemAssistContent(worker, f::configuration, target -> { },
                     (target, accept) -> { reply.set(accept); return true; },
-                    (structure, target) -> { extracted.incrementAndGet(); return new SystemAssistContent.Result("selected", List.of()); },
+                    (structure, target) -> {
+                        extracted.incrementAndGet();
+                        return new AssistContentExtractor.Extraction(new SystemAssistContent.Result("selected", List.of()));
+                    },
                     parsers::add, ignored -> { }, f.physical);
             f.capture.setAssistContent(content); f.begin(); var target = owner(f); var config = f.configuration();
             f.advanceTo(200); f.drainWorker(); assertNotNull(reply.get());
@@ -528,7 +531,8 @@ public final class SystemScopeRecordingProtectionAndroidTest {
             Handler worker = ReflectionHelpers.getField(f, "worker");
             var content = new SystemAssistContent(worker, f::configuration, target -> { },
                     (target, accept) -> { requests.incrementAndGet(); return true; },
-                    (structure, target) -> SystemAssistContent.Result.EMPTY, Runnable::run, ignored -> { }, f.physical);
+                    (structure, target) -> new AssistContentExtractor.Extraction(SystemAssistContent.Result.EMPTY),
+                    Runnable::run, ignored -> { }, f.physical);
             f.capture.setAssistContent(content); f.begin();
             var stored = RuntimeEnvironment.getApplication().getSharedPreferences("menu_queue_test", 0);
             String raw = stored.getString(io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot.KEY, null);
@@ -547,7 +551,8 @@ public final class SystemScopeRecordingProtectionAndroidTest {
             Handler worker = ReflectionHelpers.getField(f, "worker");
             var content = new SystemAssistContent(worker, f::configuration, picked -> { },
                     (picked, accept) -> { requests.incrementAndGet(); return true; },
-                    (structure, picked) -> SystemAssistContent.Result.EMPTY, Runnable::run, ignored -> { }, f.physical);
+                    (structure, picked) -> new AssistContentExtractor.Extraction(SystemAssistContent.Result.EMPTY),
+                    Runnable::run, ignored -> { }, f.physical);
             content.arm(target, config, f.downUptime, f.beganElapsed, f.beganElapsed + 200, 0);
             content.arm(target, config, f.downUptime, f.beganElapsed, f.beganElapsed + 200, 0, allowed::get);
             content.arm(target, config, f.downUptime, f.beganElapsed, f.beganElapsed + 200, 0);
@@ -564,7 +569,8 @@ public final class SystemScopeRecordingProtectionAndroidTest {
             Handler worker = ReflectionHelpers.getField(f, "worker");
             var content = new SystemAssistContent(worker, f::configuration, picked -> { },
                     (picked, accept) -> { requests.incrementAndGet(); return true; },
-                    (structure, picked) -> SystemAssistContent.Result.EMPTY, Runnable::run, ignored -> { }, f.physical);
+                    (structure, picked) -> new AssistContentExtractor.Extraction(SystemAssistContent.Result.EMPTY),
+                    Runnable::run, ignored -> { }, f.physical);
             content.arm(foreign, config, f.downUptime, f.beganElapsed, f.beganElapsed + 200, 0);
             content.arm(target, config, f.downUptime, f.beganElapsed, f.beganElapsed + 200, 0, allowed::get);
             allowed.set(false); content.cancelOwner(target, config, 0, f.downUptime);

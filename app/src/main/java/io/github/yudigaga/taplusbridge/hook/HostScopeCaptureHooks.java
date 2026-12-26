@@ -160,7 +160,7 @@ public final class HostScopeCaptureHooks {
                         if (admitted != null && chain.getThisObject() instanceof Context context && supported(context)) {
                             if (admission == admitted) admission = null;
                             if (!admitted.synthetic && SystemClock.elapsedRealtime() - admitted.at <= 10_000) {
-                                if (RecognitionPolicy.read(context).enabled(Channel.NATIVE))
+                                if (RecognitionPolicy.read(context, admitted.source).enabled(Channel.NATIVE))
                                     nativeCapture = new NativeCapture(admitted.source, admitted.at);
                                 reportContext = context;
                             }
@@ -169,7 +169,7 @@ public final class HostScopeCaptureHooks {
                         if (reportContext != null) {
                             boolean hasValidUrl = HostDragHooks.nativeUrlAvailable(admitted.service, admitted.result);
                             if (!hasValidUrl) try {
-                                String text = RecognitionPolicy.nativeText(admitted.result, RecognitionPolicy.read(reportContext));
+                                String text = RecognitionPolicy.nativeText(admitted.result, RecognitionPolicy.read(reportContext, admitted.source));
                                 hasValidUrl = !io.github.yudigaga.taplusbridge.recognition.LinkExtractor.extract(
                                         text == null ? "" : text).isEmpty();
                             } catch (ReflectiveOperationException | RuntimeException ignored) { }
@@ -291,7 +291,7 @@ public final class HostScopeCaptureHooks {
         boolean bitmapHanded = false;
         try {
             ScopeCapturePayload.validate(response, SystemClock.elapsedRealtime());
-            Bundle current = RuntimeClient.call(context, "source_scope", Bundle.EMPTY);
+            Bundle current = RuntimeClient.call(context, "source_scope", RecognitionPolicy.request(metadata.source()));
             String identity = response.getString("scope_identity");
             boolean text = "text".equals(metadata.kind());
             boolean provided = "content".equals(metadata.kind());
@@ -300,10 +300,12 @@ public final class HostScopeCaptureHooks {
                     : provided ? current.getBoolean("source_content_enabled") : linkMode) || identity == null
                     || !identity.equals(current.getString("identity"))) return;
             NativeCapture nativeResult = nativeCapture;
-            RecognitionChannels channels = RecognitionPolicy.read(context);
+            RecognitionChannels channels = RecognitionPolicy.read(context, metadata.source());
+            String[] structuredUrls = channels.enabled(Channel.ASSIST)
+                    ? ScopeCapturePayload.structuredUrls(response) : new String[0];
             if (channels.enabled(Channel.NATIVE) && !current.getBoolean("scope_link_probe_enabled") && nativeResult != null && nativeResult.source().equals(metadata.source())
                     && nativeResult.at() >= response.getLong("gesture_elapsed", metadata.capturedElapsed())
-                    && !ScopeCapturePayload.validContent(response.get("text"))) return;
+                    && !ScopeCapturePayload.validContent(response.get("text")) && structuredUrls.length == 0) return;
             PackageInfo info = context.getPackageManager().getPackageInfo(metadata.source(), 0);
             if (info.applicationInfo == null || info.applicationInfo.uid != metadata.uid()) throw new IllegalStateException("scope_capture_identity");
             PendingNative.Picks originals = pendingNative.take(metadata.source(), identity,
@@ -333,10 +335,13 @@ public final class HostScopeCaptureHooks {
             else if (text) result = payloads.createText(metadata, url, info.versionCode, nonce);
             else if (provided && ScopeCapturePayload.validContent(sourceText))
                 result = payloads.createContent(metadata, sourceText, url, info.versionCode, nonce);
+            else if (provided && structuredUrls.length > 0)
+                result = payloads.createContent(metadata, ScopeStructuredEvidence.LINK_ONLY_LABEL,
+                        null, info.versionCode, nonce);
             else if (provided && ScopeCapturePayload.validTextUrl(url))
                 result = payloads.createContent(metadata, url, url, info.versionCode, nonce);
             else return;
-            attachContent(result, sourceText, (linkMode || originalText != null || sourceText != null)
+            boolean assistTextAttached = attachContent(result, sourceText, (linkMode || originalText != null || sourceText != null)
                     && (contents.image() != null || usesBitmap));
             if (originalText != null) {
                 Object raw = result.getClass().getMethod("getPropertyMap").invoke(result);
@@ -349,8 +354,13 @@ public final class HostScopeCaptureHooks {
             if (listener == null) throw new IllegalStateException("scope_capture_callback_missing");
             synthetic.set(true);
             try {
-                bitmapHanded = usesBitmap; deliver.invoke(listener, result);
-                module.log(4, "TaplusBridge", "scope capture stage=host_submitted reason=none");
+                bitmapHanded = usesBitmap;
+                boolean structuredTaken = ScopeStructuredEvidence.deliver(result, structuredUrls,
+                        () -> deliver.invoke(listener, result));
+                String structuredDelivery = structuredTaken ? "consumed"
+                        : structuredUrls.length == 0 ? "none" : "not_consumed";
+                module.log(4, "TaplusBridge", "scope capture stage=host_submitted reason=none"
+                        + " assist_text_attached=" + assistTextAttached + " assist_structured_delivery=" + structuredDelivery);
             }
             finally { synthetic.remove(); }
         } catch (ReflectiveOperationException | android.content.pm.PackageManager.NameNotFoundException | RuntimeException failure) {
@@ -431,13 +441,15 @@ public final class HostScopeCaptureHooks {
         return result;
     }
     @SuppressWarnings("unchecked")
-    private static void attachContent(Object result, String text, boolean image) throws ReflectiveOperationException {
+    private static boolean attachContent(Object result, String text, boolean image) throws ReflectiveOperationException {
         Object raw = result.getClass().getMethod("getPropertyMap").invoke(result);
         if (raw instanceof Map<?, ?> map) {
             Map<String, Object> properties = (Map<String, Object>) map;
             if (text != null) properties.put("taplus_scope_text", text);
             if (image) properties.put("taplus_scope_mixed", true);
+            return text != null;
         }
+        return false;
     }
 
     /** At most one original text and image; stale or different-gesture content never joins a completion. */

@@ -137,6 +137,29 @@ public final class ConfigStore {
         save(editor -> editor.putBoolean(SCOPE_LINK_PROBE_KEY, value), "补点设置保存失败，请重试");
         context.sendBroadcast(new Intent(SOURCE_SCOPE_CHANGED).setPackage(HostPolicy.HOST_PACKAGE));
     }
+    public boolean linkProbeFor(String source) {
+        return readCommitted(() -> appPolicies().linkProbeFor(source, sourceScope(), scopeLinkProbeEnabled()));
+    }
+    public AppPolicies appPolicies() {
+        return readCommitted(() -> contains(AppPolicies.KEY)
+                ? AppPolicies.parse(stringValue(AppPolicies.KEY, null)) : AppPolicies.empty());
+    }
+    public void setAppPolicies(AppPolicies value) {
+        String raw = value.toJson();
+        save(editor -> editor.putString(AppPolicies.KEY, raw), "分应用策略保存失败，请重试");
+        context.sendBroadcast(new Intent(SOURCE_SCOPE_CHANGED).setPackage(HostPolicy.HOST_PACKAGE));
+    }
+    public QueryCleanup queryCleanup() {
+        return readCommitted(() -> contains(QueryCleanup.KEY)
+                ? QueryCleanup.parse(stringValue(QueryCleanup.KEY, null)) : QueryCleanup.defaults());
+    }
+    public void setQueryCleanup(QueryCleanup value) {
+        String raw = value.toJson();
+        save(editor -> editor.putString(QueryCleanup.KEY, raw), "参数清理设置保存失败，请重试");
+    }
+    void restorePreferences(Consumer<SharedPreferences.Editor> change) {
+        save(change, "设置备份恢复失败，请重试");
+    }
     public SourceScopePolicy sourceScope() {
         return readCommitted(() -> {
             if (!contains(SourceScopePolicy.KEY)) return SourceScopePolicy.unmanaged();

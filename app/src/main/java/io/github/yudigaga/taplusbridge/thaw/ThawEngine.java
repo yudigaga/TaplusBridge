@@ -9,6 +9,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.os.UserManager;
 import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
+import io.github.yudigaga.taplusbridge.bridge.CardThawTrace;
 import java.util.function.BooleanSupplier;
 
 /** Current-profile thawing. Call from a worker thread; opening the target belongs to the UI. */
@@ -74,16 +75,29 @@ public final class ThawEngine {
     }
 
     /** Only enables a visible, user-disabled package selected by the host's active card. */
-    public static boolean thawRecognitionCard(Context context, String packageName, Mode mode, BooleanSupplier current) {
+    public static boolean thawRecognitionCard(Context context, String packageName, Mode mode, BooleanSupplier current,
+                                              long attempt) {
         if (onMainThread() || mode == null) return false;
         BooleanSupplier permitted = () -> !Thread.currentThread().isInterrupted() && current.getAsBoolean()
                 && isRecognitionCardUserDisabled(context, packageName);
-        if (!permitted.getAsBoolean()) return false;
+        if (!permitted.getAsBoolean()) {
+            CardThawTrace.reportState(attempt, "command", "not_permitted", context, packageName);
+            return false;
+        }
+        CardThawTrace.report(attempt, "command", "requested mode=" + mode.name());
         BoundedCommandRunner.Outcome result = mode == Mode.ROOT
                 ? BoundedCommandRunner.root(RootCommandPolicy.enableRecognitionCardCommand(packageName))
                 : ShizukuAccess.thaw(context, packageName, 0, permitted);
-        return result.successful() && current.getAsBoolean() && waitForReady(context, packageName).success
-                && recognitionCardControlAllowed(context);
+        CardThawTrace.report(attempt, "command", (result.successful() ? "success" : "failed")
+                + " completed=" + result.completed + " exit=" + result.exitCode);
+        if (!result.successful()) return false;
+        if (!current.getAsBoolean()) {
+            CardThawTrace.report(attempt, "verify", "request_changed");
+            return false;
+        }
+        boolean ready = waitForReady(context, packageName).success && recognitionCardControlAllowed(context);
+        CardThawTrace.reportState(attempt, "verify", ready ? "ready" : "unconfirmed", context, packageName);
+        return ready;
     }
 
     private static boolean recognitionCardControlAllowed(Context context) {

@@ -20,17 +20,44 @@ public final class LinkExtractor {
     public static final int MAX_RESULTS = 64;
     private static final Pattern ENTITY = Pattern.compile("&(?:amp|lt|gt|quot|apos|nbsp|#[0-9]{1,7}|#x[0-9a-fA-F]{1,6});");
     private static final Pattern URL_TOKEN = Pattern.compile("(?i)(?<![a-z0-9_])(?:"
-            + "(?:magnet:\\?|ed2k://)[^\\s<>\\\"\\p{Cc}]+"
-            + "|(?:https?://|www\\.)[^\\s<>\\\"'\\p{Cc}，。！？；、‘’“”《》【】]+)");
+            + "(?:magnet:\\?|ed2k://\\|file\\|[^|/<>\"\\p{Cc}\\p{Zl}\\p{Zp}]+\\||ed2k://)[^\\s<>\\\"\\p{Cc}]+"
+            + "|(?:https?://|www\\.)[^\\s<>\\\"'\\p{Cc}\\p{Z}，。！？；、‘’“”《》【】]+)");
     private static final Pattern TAG = Pattern.compile("(?s)<!\\[CDATA\\[.*?\\]\\]>|<!--.*?-->|<[^>]{0,8192}>");
     private static final Pattern TAG_NAME = Pattern.compile("^<\\s*(/?)\\s*([A-Za-z_][A-Za-z0-9_:.-]*)");
-    private static final Pattern HREF = Pattern.compile("(?is)\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))");
+    private static final Pattern ATTRIBUTE = Pattern.compile("\\s([^\\s=<>\"']+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>\"']+))");
     private static final Pattern CARD = Pattern.compile("(?i)<\\s*(?:[a-z_][a-z0-9_.-]*:)?(?:appmsg|msg|card|weibo|statuses|status|url)\\b");
     private static final Pattern DNS_LABEL = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
 
     private LinkExtractor() { }
 
     public static List<String> extract(String raw) {
+        return extract(raw, MAX_RESULTS);
+    }
+
+    public static List<String> sharedText(String raw) {
+        if (raw == null || raw.isBlank()) return List.of();
+        if (raw.length() > MAX_INPUT_LENGTH) throw new IllegalArgumentException("share_too_large");
+        Matcher tokens = URL_TOKEN.matcher(raw);
+        while (tokens.find()) {
+            String token = RouteLink.normalizePastedEd2k(tokens.group());
+            if (token.length() > MAX_URL_LENGTH && trimPunctuation(token).length() > MAX_URL_LENGTH)
+                throw new IllegalArgumentException("address_too_long");
+        }
+        // Card metadata may span lines. Only plain-text shares provide independent address lines.
+        boolean markup = TAG.matcher(raw).find() || TAG.matcher(decodeEntities(raw)).find();
+        Set<String> links = new LinkedHashSet<>();
+        for (String line : markup ? new String[]{raw} : raw.split("\\R")) {
+            String address = line.trim();
+            if (address.isEmpty() || !markup && !URL_TOKEN.matcher(address).find()) continue;
+            if (URL_TOKEN.matcher(address).matches() && RouteLink.validHttp(address) && validUrl(address)
+                    && !address.contains("…") && !address.endsWith("...")) links.add(address);
+            else links.addAll(extract(line, MAX_RESULTS + 1));
+            if (links.size() > MAX_RESULTS) throw new IllegalArgumentException("too_many_links");
+        }
+        return immutable(links);
+    }
+
+    private static List<String> extract(String raw, int limit) {
         if (raw == null || raw.isEmpty() || raw.length() > MAX_INPUT_LENGTH) return Collections.emptyList();
         String complete = raw.trim();
         if (RouteLink.valid(complete) && !RouteLink.validHttp(complete)) return List.of(complete);
@@ -39,26 +66,26 @@ public final class LinkExtractor {
         String upper = decoded.toUpperCase(Locale.ROOT);
         // No XML parser or entity resolver is used. Declaration URLs must not become results.
         if (upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY")) return Collections.emptyList();
-        Markup markup = readMarkup(text);
+        Markup markup = readMarkup(text, limit);
         if (markup.hasCanonical) return immutable(markup.canonical);
         if (!markup.urls.isEmpty()) return immutable(markup.urls);
         if (!markup.anchors.isEmpty()) return immutable(markup.anchors);
         if (CARD.matcher(text).find()) return Collections.emptyList();
         Set<String> links = new LinkedHashSet<>();
         Matcher matcher = URL_TOKEN.matcher(TAG.matcher(raw).replaceAll(" "));
-        while (matcher.find() && links.size() < MAX_RESULTS) {
+        while (links.size() < limit && matcher.find()) {
             String token = matcher.group();
             boolean download = token.regionMatches(true, 0, "magnet:", 0, 7) || token.regionMatches(true, 0, "ed2k:", 0, 5);
             if (download) add(links, token);
             else {
                 Matcher parts = URL_TOKEN.matcher(decodeEntities(token));
-                while (parts.find() && links.size() < MAX_RESULTS) add(links, parts.group());
+                while (links.size() < limit && parts.find()) add(links, parts.group());
             }
         }
         return immutable(links);
     }
 
-    private static Markup readMarkup(String text) {
+    private static Markup readMarkup(String text, int limit) {
         Markup found = new Markup();
         Deque<String> stack = new ArrayDeque<>();
         int urlStart = -1;
@@ -83,18 +110,20 @@ public final class LinkExtractor {
                     if (value.startsWith("<![CDATA[") && value.endsWith("]]>")) {
                         value = value.substring(9, value.length() - 3).trim();
                     } else value = decodeEntities(value);
-                    add(canonical ? found.canonical : found.urls, value);
+                    addAddress(canonical ? found.canonical : found.urls, value, limit);
                     urlStart = -1;
                 }
                 stack.pop();
                 continue;
             }
             if ("a".equals(name)) {
-                Matcher href = HREF.matcher(tag);
-                if (href.find()) {
-                    String value = href.group(1) != null ? href.group(1)
-                            : href.group(2) != null ? href.group(2) : href.group(3);
-                    add(found.anchors, decodeEntities(value));
+                Matcher attr = ATTRIBUTE.matcher(tag);
+                while (attr.find()) {
+                    if (!"href".equalsIgnoreCase(attr.group(1))) continue;
+                    String value = attr.group(2) != null ? attr.group(2)
+                            : attr.group(3) != null ? attr.group(3) : attr.group(4);
+                    addAddress(found.anchors, decodeEntities(value), limit);
+                    break;
                 }
             }
             if (tag.matches("(?s).*/\\s*>")) continue;
@@ -109,9 +138,16 @@ public final class LinkExtractor {
         return found;
     }
 
+    private static void addAddress(Set<String> links, String raw, int limit) {
+        if (links.size() >= limit) return;
+        String value = RouteLink.normalizePastedEd2k(raw.trim());
+        if (value.regionMatches(true, 0, "www.", 0, 4)) value = "https://" + value;
+        if (RouteLink.valid(value) && validUrl(value)) links.add(value);
+    }
+
     private static void add(Set<String> links, String raw) {
-        if (links.size() >= MAX_RESULTS || raw == null) return;
-        String supplied = raw.trim();
+        if (raw == null) return;
+        String supplied = RouteLink.normalizePastedEd2k(raw.trim());
         if (RouteLink.valid(supplied) && !RouteLink.validHttp(supplied)) { links.add(supplied); return; }
         if (raw.contains("…") || raw.matches("(?s).*\\.{3,}[)\\]}.。！？，,;:]*$")) return;
         String value = trimPunctuation(supplied);
@@ -123,21 +159,24 @@ public final class LinkExtractor {
 
     private static String trimPunctuation(String value) {
         int end = value.length();
+        int[] excess = null;
         while (end > 0) {
             char tail = value.charAt(end - 1);
             if ("，。！？；、‘’“”《》【】〉」』〕〗,.;!?".indexOf(tail) >= 0) { end--; continue; }
-            char open = tail == ')' || tail == '）' ? (tail == ')' ? '(' : '（')
-                    : tail == ']' ? '[' : tail == '}' ? '{' : 0;
-            if (open != 0 && count(value, tail, end) > count(value, open, end)) { end--; continue; }
+            int close = ")）]}".indexOf(tail);
+            if (close >= 0) {
+                if (excess == null) {
+                    excess = new int[4];
+                    for (int i = 0; i < end; i++) {
+                        int pair = "()（）[]{}".indexOf(value.charAt(i));
+                        if (pair >= 0) excess[pair / 2] += pair % 2 == 0 ? -1 : 1;
+                    }
+                }
+                if (excess[close] > 0) { excess[close]--; end--; continue; }
+            }
             break;
         }
         return value.substring(0, end);
-    }
-
-    private static int count(String text, char needle, int end) {
-        int count = 0;
-        for (int i = 0; i < end; i++) if (text.charAt(i) == needle) count++;
-        return count;
     }
 
     private static boolean validUrl(String value) {

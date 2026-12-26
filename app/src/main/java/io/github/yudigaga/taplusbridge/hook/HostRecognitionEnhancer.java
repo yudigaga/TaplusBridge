@@ -13,6 +13,8 @@ import android.view.View;
 import android.widget.TextView;
 import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
 import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
+import io.github.yudigaga.taplusbridge.recognition.RouteLink;
+import io.github.yudigaga.taplusbridge.runtime.BridgeTransport;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels.Channel;
 import java.lang.reflect.Array;
@@ -44,6 +46,7 @@ public final class HostRecognitionEnhancer {
     private final Field intent;
     private final LinkedHashSet<String> links = new LinkedHashSet<>();
     private final Set<String> probeLinks = new LinkedHashSet<>();
+    private List<String> structuredPreview = List.of();
     private static final Map<Object, LinkCard> LINK_CARDS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Set<Object> OWNED_LINK_CARDS = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private final Set<Object> ownedCards = Collections.newSetFromMap(new WeakHashMap<>());
@@ -54,7 +57,8 @@ public final class HostRecognitionEnhancer {
     public static List<String> batchLinks(Object model) {
         LinkCard card = linkCard(model); return card == null ? List.of() : card.links();
     }
-    private final Map<String, CachedPreview> previews = new LinkedHashMap<>();
+    private record PreviewKey(boolean local, boolean clipboard, String source, String url, String candidate) { }
+    private final Map<PreviewKey, CachedPreview> previews = new LinkedHashMap<>();
     private final Map<Object, Drawable> boundIcons = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Object, String> boundTargets = Collections.synchronizedMap(new WeakHashMap<>());
     private final Set<String> reported = new LinkedHashSet<>();
@@ -139,6 +143,7 @@ public final class HostRecognitionEnhancer {
         ownedCards.clear();
         links.clear();
         probeLinks.clear();
+        structuredPreview = List.of();
         synchronized (previews) { previews.clear(); }
         boundIcons.clear();
         boundTargets.clear();
@@ -160,8 +165,11 @@ public final class HostRecognitionEnhancer {
 
     public synchronized void captureText(String text, String channel) {
         if (channel == null || !Set.of("native", "assist", "ocr", "server", "clipboard", "probe").contains(channel)) return;
+        captureLinks(LinkExtractor.extract(text), channel, text == null ? 0 : text.length());
+    }
+
+    private void captureLinks(List<String> found, String channel, int inputLength) {
         int previousSize = links.size();
-        List<String> found = LinkExtractor.extract(text);
         for (String url : found) {
             if (links.size() >= LinkExtractor.MAX_RESULTS) break;
             links.add(url);
@@ -177,18 +185,35 @@ public final class HostRecognitionEnhancer {
             }
         }
         diagnostic("capture_text", links.isEmpty() ? "empty" : "captured", null,
-                text == null ? 0 : text.length(), links.size(), null, null);
+                inputLength, links.size(), null, null);
         if (previousSize == 0 && !links.isEmpty() && pickStartedNanos > 0)
             performance("pick_to_url", pickStartedNanos, "success");
     }
 
     public synchronized List<String> capturedLinks() { return new ArrayList<>(links); }
 
-    private static void addLinks(Set<String> links, String text) {
-        for (String url : LinkExtractor.extract(text)) {
+    synchronized void replaceStructuredPreview(List<String> urls) { structuredPreview = List.copyOf(urls); }
+
+    synchronized boolean hasPreviewLinks() { return !structuredPreview.isEmpty() || !links.isEmpty(); }
+    public synchronized int previewCount() { return structuredPreview.isEmpty() ? links.size() : structuredPreview.size(); }
+
+    private record PreviewLinks(List<String> urls, boolean structured) { }
+
+    private synchronized PreviewLinks previewLinks(boolean clipboard) {
+        return clipboard || structuredPreview.isEmpty()
+                ? new PreviewLinks(capturedLinks(), false) : new PreviewLinks(structuredPreview, true);
+    }
+
+    private static boolean addLinks(Set<String> links, String text) {
+        return addLinks(links, LinkExtractor.extract(text));
+    }
+
+    private static boolean addLinks(Set<String> links, List<String> found) {
+        for (String url : found) {
             if (links.size() >= LinkExtractor.MAX_RESULTS) break;
             links.add(url);
         }
+        return !found.isEmpty();
     }
 
     /** Existing server URL cards also end the need to simulate a click on the original source. */
@@ -196,16 +221,17 @@ public final class HostRecognitionEnhancer {
         if(recommendations==null)return;
         Set<String> found = new LinkedHashSet<>();
         for(Object info:recommendations)if(modelClass.isInstance(info) && !HostCaptureAction.isAction(info)) {
-            addLinks(found, read(detailUrl,info));
+            String url = read(detailUrl,info);
+            if (RouteLink.valid(url)) found.add(url); else addLinks(found, url);
             Intent candidate=nativeCandidate(info);
-            if(candidate!=null)addLinks(found, candidate.getDataString());
+            if (candidate != null && RouteLink.valid(candidate.getDataString())) found.add(candidate.getDataString());
         }
-        captureText(String.join("\n", found), "server");
+        captureLinks(List.copyOf(found), "server", found.stream().mapToInt(String::length).sum());
     }
 
     public synchronized void captureProbeUrl(String url) {
-        if (!io.github.yudigaga.taplusbridge.recognition.RouteLink.valid(url)) return;
-        captureText(url, "probe"); probeLinks.add(url);
+        if (!RouteLink.valid(url)) return;
+        captureLinks(List.of(url), "probe", url.length()); probeLinks.add(url);
     }
     public synchronized boolean isProbeRecommendation(Object info) {
         return modelClass.isInstance(info) && probeLinks.contains(read(detailUrl, info));
@@ -218,11 +244,13 @@ public final class HostRecognitionEnhancer {
 
     public void capture(Object catcherResult, RecognitionChannels channels) {
         if (catcherResult == null) return;
-        captureChannels(catcherResult, channels, (text, channel) -> {
-            if (channel == null) synchronized (this) { addLinks(links, text); }
-            else if ("probe".equals(channel)) captureProbeUrl(text);
-            else captureText(text, channel);
-        });
+        captureChannels(catcherResult, channels, (urls, channel) -> {
+            synchronized (this) {
+                if (channel == null) addLinks(links, urls);
+                else if ("probe".equals(channel)) captureProbeUrl(urls.get(0));
+                else captureLinks(urls, channel, urls.stream().mapToInt(String::length).sum());
+            }
+        }, this::reportPickEvidence);
         diagnostic("capture_catcher", "captured", null, 0, capturedLinks().size(), null, null);
     }
 
@@ -233,34 +261,85 @@ public final class HostRecognitionEnhancer {
 
     static List<String> catcherLinks(Object catcherResult, RecognitionChannels channels) {
         Set<String> found = new LinkedHashSet<>();
-        captureChannels(catcherResult, channels, (text, channel) -> addLinks(found, text));
+        captureChannels(catcherResult, channels, (text, channel) -> addLinks(found, text), null);
         return new ArrayList<>(found);
     }
 
-    private static void captureChannels(Object result, RecognitionChannels channels, BiConsumer<String, String> capture) {
+    private static void captureChannels(Object result, RecognitionChannels channels, BiConsumer<List<String>, String> capture,
+                                        Consumer<String> pickEvidence) {
         boolean forwarded = RecognitionPolicy.marked(result, "taplus_drag");
         Map<?, ?> properties = RecognitionPolicy.properties(result);
         if ((forwarded || channels.enabled(Channel.ASSIST)) && properties.get("taplus_scope_text") instanceof String text)
-            capture.accept(text, forwarded ? null : "assist");
+            capture.accept(LinkExtractor.extract(text), forwarded ? null : "assist");
         if (properties.get("taplus_scope_link_url") instanceof String url && ScopeCapturePayload.validTextUrl(url))
-            capture.accept(url, forwarded ? null : "probe");
+            capture.accept(List.of(url), forwarded ? null : "probe");
         if (forwarded) {
-            try { capture.accept(HostScopeCaptureHooks.nativeText(result), null); }
+            try { capture.accept(LinkExtractor.extract(HostScopeCaptureHooks.nativeText(result)), null); }
             catch (ReflectiveOperationException | RuntimeException ignored) { }
         } else if (channels.enabled(Channel.NATIVE)) {
             Set<String> found = new LinkedHashSet<>();
             if (properties.get("taplus_native_text") instanceof String text) addLinks(found, text);
-            catcherPayloads(result, payload -> scanPayload(payload, text -> addLinks(found, text)), ignored -> { });
-            capture.accept(String.join("\n", found), "native");
+            Consumer<Object> scan = payload -> scanPayload(payload, text -> addLinks(found, text));
+            catcherPayloads(result, pickEvidence == null ? scan : payload -> scanNativePick(payload, found, pickEvidence),
+                    scan, ignored -> { });
+            capture.accept(List.copyOf(found), "native");
         }
     }
 
-    private static void catcherPayloads(Object catcherResult, Consumer<Object> capture,
+    private void reportPickEvidence(String evidence) {
+        synchronized (reported) {
+            if (reported.size() >= 64 || !reported.add(evidence)) return;
+        }
+        try { reporter.accept(evidence); }
+        catch (RuntimeException ignored) { }
+    }
+
+    private static void scanNativePick(Object payload, Set<String> links, Consumer<String> evidence) {
+        CharSequence acquired = null;
+        int acquiredLength = -1;
+        boolean scopeCapture = false;
+        try {
+            Object raw = payload instanceof Map<?, ?> map ? map.get("pick_mode") : null;
+            scopeCapture = raw instanceof Bundle bundle && bundle.getBoolean("taplus_scope_capture");
+            if (!scopeCapture) {
+                Object supplied = raw instanceof Bundle bundle ? bundle.get("viewContent")
+                        : raw instanceof Map<?, ?> map ? map.get("viewContent") : raw;
+                if (supplied instanceof CharSequence text) {
+                    acquired = text;
+                    acquiredLength = text.length();
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            // Unreadable diagnostic metadata cannot suppress ordinary extraction.
+        }
+        if (scopeCapture) {
+            scanPayload(payload, text -> addLinks(links, text));
+            return;
+        }
+        CharSequence selected = acquired;
+        boolean[] selectedScanned = {false};
+        boolean[] selectedUrl = {false};
+        scanPayloadWithOrigin(payload, (candidate, origin) -> {
+            boolean found = addLinks(links, candidate);
+            if (selected != null && origin == selected) {
+                selectedScanned[0] = true;
+                selectedUrl[0] |= found;
+            }
+        });
+        String acquiredChars = acquiredLength < 0 ? "unknown" : Integer.toString(acquiredLength);
+        String hasUrl = selectedScanned[0] && (selectedUrl[0]
+                || acquiredLength >= 0 && acquiredLength <= LinkExtractor.MAX_INPUT_LENGTH)
+                ? Boolean.toString(selectedUrl[0]) : "unknown";
+        evidence.accept("recognition pick_evidence source=host_text_pick acquired_chars=" + acquiredChars
+                + " visible_chars=unknown full_chars=unknown input_url=" + hasUrl);
+    }
+
+    private static void catcherPayloads(Object catcherResult, Consumer<Object> textPick, Consumer<Object> capture,
                                         Consumer<Class<?>> failure) {
         if (catcherResult == null) return;
         try {
             Method params = catcherResult.getClass().getMethod("getParams", String.class);
-            capture.accept(params.invoke(catcherResult, "text_pick"));
+            textPick.accept(params.invoke(catcherResult, "text_pick"));
             capture.accept(params.invoke(catcherResult, "image_pick"));
             try {
                 Method properties = catcherResult.getClass().getMethod("getPropertyMap");
@@ -286,31 +365,39 @@ public final class HostRecognitionEnhancer {
 
     /** Only scalar strings and bounded containers are inspected; arbitrary message objects are not walked. */
     public void capturePayload(Object payload) {
-        scanPayload(payload, this::captureText);
+        scanPayload(payload, urls -> {
+            synchronized (this) { captureLinks(urls, "native", urls.stream().mapToInt(String::length).sum()); }
+        });
     }
 
-    private static void scanPayload(Object payload, Consumer<String> capture) {
+    private static void scanPayload(Object payload, Consumer<List<String>> capture) {
+        scanPayloadWithOrigin(payload, (value, ignored) -> capture.accept(value));
+    }
+
+    private static void scanPayloadWithOrigin(Object payload, BiConsumer<List<String>, CharSequence> capture) {
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         int[] budget = {MAX_METADATA_NODES};
         scanPayload(payload, capture, visited, budget, 0);
     }
 
     @SuppressWarnings("deprecation")
-    private static void scanPayload(Object payload, Consumer<String> capture, Set<Object> visited,
+    private static void scanPayload(Object payload, BiConsumer<List<String>, CharSequence> capture, Set<Object> visited,
                                     int[] budget, int depth) {
         if (payload == null || depth > 5 || budget[0]-- <= 0) return;
         if (payload instanceof CharSequence text) {
             if (payload instanceof Spanned spanned) {
                 URLSpan[] spans = spanned.getSpans(0, spanned.length(), URLSpan.class);
-                for (int i = 0; i < Math.min(spans.length, MAX_METADATA_NODES); i++)
-                    capture.accept(spans[i].getURL());
+                for (int i = 0; i < Math.min(spans.length, MAX_METADATA_NODES); i++) {
+                    String address = spans[i].getURL();
+                    if (RouteLink.valid(address)) capture.accept(List.of(address), text);
+                }
             }
-            capture.accept(text.toString());
+            capture.accept(LinkExtractor.extract(text.toString()), text);
             return;
         }
         if (!visited.add(payload)) return;
         if (payload instanceof Uri uri) {
-            capture.accept(uri.toString());
+            if (RouteLink.valid(uri.toString())) capture.accept(List.of(uri.toString()), null);
         } else if (payload instanceof Intent capturedIntent) {
             scanPayload(capturedIntent.getData(), capture, visited, budget, depth + 1);
             scanPayload(capturedIntent.getExtras(), capture, visited, budget, depth + 1);
@@ -366,26 +453,29 @@ public final class HostRecognitionEnhancer {
         if (originals != null) for (Object info : originals) {
             if (modelClass.isInstance(info)) {
                 String url = read(detailUrl, info);
-                if (url != null) existing.addAll(LinkExtractor.extract(url));
+                if (ScopeCapturePayload.validTextUrl(url)) existing.add(url);
+                else if (url != null) existing.addAll(LinkExtractor.extract(url));
             }
         }
         Map<String, List<String>> grouped = new LinkedHashMap<>();
         Map<String, Preview> destinations = new LinkedHashMap<>();
-        if (context != null) for (String url : capturedLinks()) {
-            if (existing.contains(url)) continue;
-            Preview resolved = resolve(context, url, null, source, true);
+        PreviewLinks preview = previewLinks(clipboard);
+        List<String> pending = new ArrayList<>();
+        if (context != null) for (String url : preview.urls()) if (existing.add(url)) pending.add(url);
+        Map<String, Preview> resolvedLinks = resolveLocal(context, pending, source, clipboard);
+        for (String url : pending) {
+            Preview resolved = resolvedLinks.get(url);
             if (resolved == null) continue;
             // Browser fallbacks have no rule for the multi-link chooser to revalidate on click.
             String group = resolved.browserFallback() ? resolved.target() + '\n' + url : resolved.target();
             grouped.computeIfAbsent(group, ignored -> new ArrayList<>()).add(url);
             destinations.put(group, resolved);
-            existing.add(url);
         }
         for (Map.Entry<String, List<String>> entry : grouped.entrySet()) {
             List<String> selected = List.copyOf(entry.getValue());
             Preview resolved = destinations.get(entry.getKey());
             try {
-                Object model = newModel(selected.get(0), resolved.target(), resolved.label());
+                Object model = newModel(selected.get(0), resolved.target(), resolved.label(), preview.structured());
                 if (selected.size() > 1) title.set(model, groupTitle(selected, resolved.label()));
                 synchronized (this) { ownedCards.add(model); }
                 OWNED_LINK_CARDS.add(model);
@@ -406,8 +496,14 @@ public final class HostRecognitionEnhancer {
     }
 
     Object newModel(String url, String target, String label) throws ReflectiveOperationException {
+        return newModel(url, target, label, false);
+    }
+
+    private Object newModel(String url, String target, String label, boolean structured)
+            throws ReflectiveOperationException {
         if (!HostPolicy.validTarget(target) || label == null || label.isBlank()
-                || !LinkExtractor.extract(url).contains(url)) throw new IllegalArgumentException("Invalid card preview");
+                || !(structured ? ScopeCapturePayload.validTextUrl(url) : RouteLink.valid(url)))
+            throw new IllegalArgumentException("Invalid card preview");
         Object model = modelConstructor.newInstance();
         title.set(model, "在" + label + "打开");
         category.set(model, "URL");
@@ -446,9 +542,10 @@ public final class HostRecognitionEnhancer {
             diagnostic("bind_recommend", "unsupported", null, 0, 0, null, null);
             return;
         }
-        Preview resolved = resolve(view.getContext(), read(detailUrl, info), candidate, source);
-        if (resolved != null) applyCard(card, resolved);
         LinkCard selected = linkCard(info);
+        Preview resolved = selected == null ? resolve(view.getContext(), read(detailUrl, info), candidate, source)
+                : resolve(view.getContext(), selected.links().get(0), null, selected.source(), true, selected.clipboard());
+        if (resolved != null) applyCard(card, resolved);
         if (resolved != null && selected != null && selected.links().size() > 1) {
             Object caption = value(card, "mRecommendTitle");
             if (caption instanceof TextView text) text.setText(groupTitle(selected.links(), resolved.label()));
@@ -471,7 +568,7 @@ public final class HostRecognitionEnhancer {
                 return;
             }
             String url = (String) entity.getClass().getMethod("getEntityStr").invoke(entity);
-            List<String> extracted = LinkExtractor.extract(url);
+            List<String> extracted = RouteLink.valid(url) ? List.of(url) : LinkExtractor.extract(url);
             if (extracted.isEmpty()) {
                 diagnostic("bind_ner", "empty", null, 0, 0, null, null);
                 return;
@@ -516,29 +613,111 @@ public final class HostRecognitionEnhancer {
         } catch (java.net.URISyntaxException ignored) { return null; }
     }
 
-    private Preview resolve(Context context, String url, Intent candidate, String source) {
-        return resolve(context, url, candidate, source, false);
+    @SuppressWarnings("deprecation")
+    private Map<String, Preview> resolveLocal(Context context, List<String> pending, String source, boolean clipboard) {
+        Map<String, Preview> resolved = new LinkedHashMap<>();
+        if (pending.size() == 1) {
+            String url = pending.get(0);
+            resolved.put(url, resolve(context, url, null, source, true, clipboard));
+            return resolved;
+        }
+        Map<String, Preview> targets = new LinkedHashMap<>();
+        List<String> missing = new ArrayList<>();
+        long now = System.nanoTime();
+        for (String url : pending) {
+            Preview cached = cachedPreview(new PreviewKey(true, clipboard, source, url, null), now);
+            if (cached == null) missing.add(url);
+            else {
+                resolved.put(url, cached);
+                targets.put(cached.target(), cached);
+            }
+        }
+        for (int index = 0; index < missing.size();) {
+            ArrayList<String> urls = new ArrayList<>();
+            int chars = 0;
+            while (index < missing.size() && urls.size() < BridgeContract.PREVIEW_LINKS) {
+                String url = missing.get(index);
+                if (!urls.isEmpty() && chars + url.length() > BridgeContract.PREVIEW_CHARS) break;
+                urls.add(url); chars += url.length(); index++;
+            }
+            long began = System.nanoTime();
+            Bundle query = new Bundle();
+            query.putStringArrayList("links", urls);
+            query.putStringArrayList("known_targets", new ArrayList<>(targets.keySet()));
+            query.putString("source", source); query.putBoolean("clipboard", clipboard);
+            try {
+                Bundle response = BridgeTransport.call(context, BridgeContract.RESOLVE_BATCH, query);
+                ArrayList<Bundle> rows = response == null ? null : response.getParcelableArrayList("results");
+                Bundle display = response == null ? null : response.getBundle("targets");
+                if (rows == null || rows.size() != urls.size() || display == null) {
+                    diagnostic("resolve", "none", null, urls.size(), 0, null,
+                            response == null ? "empty_response" : response.getString("reason", "invalid_preview"));
+                    performance("resolve", began, "none");
+                    continue;
+                }
+                int matches = 0;
+                for (int i = 0; i < rows.size(); i++) {
+                    Bundle row = rows.get(i);
+                    String name = row.getString("target");
+                    if (!HostPolicy.validTarget(name)) {
+                        diagnostic("resolve", "none", null, 1, 0, null, row.getString("reason", "invalid_preview"));
+                        continue;
+                    }
+                    Preview target = targets.get(name);
+                    if (target == null) {
+                        Bundle app = display.getBundle(name);
+                        String title = app == null ? null : app.getString("title");
+                        if (title == null || title.isBlank() || title.length() > 256) continue;
+                        target = new Preview(name, title, app.getParcelable("icon"), false);
+                        targets.put(name, target);
+                    }
+                    Preview decision = row.getBoolean("browser_fallback")
+                            ? new Preview(name, target.label(), target.icon(), true) : target;
+                    resolved.put(urls.get(i), decision);
+                    rememberPreview(new PreviewKey(true, clipboard, source, urls.get(i), null), decision, began);
+                    matches++;
+                    diagnostic("resolve", "success", name, 1, target.icon() == null ? 0 : 1, null, null);
+                }
+                performance("resolve", began, matches == 0 ? "none" : "success");
+            } catch (RuntimeException unavailable) {
+                diagnostic("resolve", "failed", null, urls.size(), 0, unavailable.getClass(), "exception");
+                performance("resolve", began, "failed");
+            }
+        }
+        return resolved;
     }
 
-    private Preview resolve(Context context, String url, Intent candidate, String source, boolean local) {
+    private Preview resolve(Context context, String url, Intent candidate, String source) {
+        return resolve(context, url, candidate, source, false, false);
+    }
+
+    private Preview cachedPreview(PreviewKey key, long now) {
+        synchronized (previews) {
+            CachedPreview cached = previews.get(key);
+            return cached != null && now >= cached.at() && now - cached.at() < PREVIEW_TTL_NANOS ? cached.preview() : null;
+        }
+    }
+
+    private void rememberPreview(PreviewKey key, Preview resolved, long now) {
+        // Browser preferences may change between two binds of the same card.
+        if (resolved == null || resolved.browserFallback()) return;
+        synchronized (previews) {
+            if (previews.size() >= LinkExtractor.MAX_RESULTS) previews.clear();
+            previews.put(key, new CachedPreview(now, resolved));
+        }
+    }
+
+    private Preview resolve(Context context, String url, Intent candidate, String source, boolean local, boolean clipboard) {
         if (context == null || (url == null && candidate == null)) {
             diagnostic("resolve", "skipped", null, 0, 0, null, "invalid_request");
             return null;
         }
         long startedNanos = System.nanoTime();
-        // Native-only recommendations include the candidate in the key; no content is written to logs.
-        String key = local + "\n" + String.valueOf(source) + '\n' + String.valueOf(url) + '\n'
-                + (candidate == null ? "" : candidate.toUri(0));
-        long now = startedNanos;
-        CachedPreview cachedPreview = null;
-        synchronized (previews) {
-            CachedPreview cached = previews.get(key);
-            if (cached != null && now - cached.at() >= 0 && now - cached.at() < PREVIEW_TTL_NANOS)
-                cachedPreview = cached;
-        }
-        if (cachedPreview != null) {
+        PreviewKey key = new PreviewKey(local, clipboard, source, url, candidate == null ? null : candidate.toUri(0));
+        Preview cached = cachedPreview(key, startedNanos);
+        if (cached != null) {
             performance("resolve", startedNanos, "cache_hit");
-            return cachedPreview.preview();
+            return cached;
         }
         Preview resolved = null;
         String perfOutcome = "none";
@@ -547,6 +726,7 @@ public final class HostRecognitionEnhancer {
             request.putString("url", url);
             request.putString("source", source);
             request.putBoolean("local_recognition", local);
+            if (clipboard) request.putBoolean("clipboard", true);
             request.putParcelable("candidate", candidate);
             Bundle response = io.github.yudigaga.taplusbridge.runtime.BridgeTransport.call(context,"resolve",request);
             String target = response == null ? null : response.getString("target");
@@ -564,11 +744,7 @@ public final class HostRecognitionEnhancer {
             perfOutcome = "failed";
             diagnostic("resolve", "failed", null, 0, 0, ignored.getClass(), "exception");
         }
-        // A browser selection may change immediately; only successful rule/native previews use the TTL.
-        if (resolved != null && !resolved.browserFallback()) synchronized (previews) {
-            if (previews.size() >= 32) previews.clear();
-            previews.put(key, new CachedPreview(now, resolved));
-        }
+        rememberPreview(key, resolved, startedNanos);
         performance("resolve", startedNanos, perfOutcome);
         return resolved;
     }

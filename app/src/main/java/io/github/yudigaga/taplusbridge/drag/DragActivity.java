@@ -224,7 +224,9 @@ public final class DragActivity extends ComponentActivity {
         if (!allowed()) { finish(); return; }
         if (links.isEmpty()) return;
         if (links.size() == 1) {
-            if ("browser".equals(action)) browser(links.get(0)); else rules(links.get(0));
+            String url = links.get(0);
+            if ("browser".equals(action)) browser(new ConfigStore(this).queryCleanup().clean(url));
+            else rules(url);
             return;
         }
         if (!links.stream().allMatch(DragActivity::downloadLink)) {

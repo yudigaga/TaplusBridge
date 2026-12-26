@@ -34,6 +34,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import io.github.yudigaga.taplusbridge.hook.ResultWindowLaunchAndroidTest
 import io.github.yudigaga.taplusbridge.rules.RuleRepository
+import io.github.yudigaga.taplusbridge.recognition.RecognitionReport
 import io.github.yudigaga.taplusbridge.thaw.ThawEngine
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -146,6 +147,19 @@ class MiuixSettingsScreenTest {
         openOverview("about")
         overviewNode("action.logs").assertIsDisplayed()
         capture("about-light")
+        closeOverview()
+    }
+
+    @Test fun aboutShowsCurrentRecognitionResultAndReturnsToVersionDetails() {
+        compose.runOnIdle {
+            RecognitionReport.save(compose.activity, RecognitionReport.event(android.os.SystemClock.elapsedRealtime(),
+                RecognitionReport.ASSIST, 0, RecognitionReport.GAP))
+        }
+        openOverview("about")
+        overviewNode("action.logs").performClick()
+        overviewNode("recognition.recent").assertIsDisplayed().assertTextContains("相邻卡片", substring = true)
+        compose.onNodeWithTag("message.close").performClick()
+        overviewNode("about.version").assertIsDisplayed()
         closeOverview()
     }
 
@@ -586,10 +600,76 @@ class MiuixSettingsScreenTest {
         compose.onNodeWithTag("rules.import").assertExists()
         compose.onNodeWithTag("rules.export").assertExists()
         compose.onNodeWithTag("rules.clear").assertExists()
+        compose.onNodeWithTag("settings.backup").assertExists()
+        compose.onNodeWithTag("settings.restore").assertExists()
         compose.onNodeWithTag("rules.manage.close").assertIsDisplayed().performClick()
         compose.onNodeWithTag("rules.behavior").performClick()
         compose.onNodeWithTag("toggle.native").assertIsOff()
         compose.onNodeWithTag("rules.behavior.close").performClick()
+    }
+
+    @Test fun cleanupEditorShowsBuiltInsAndAllowsSavingWithoutManualRules() {
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.behavior").performClick()
+        compose.onNodeWithTag("rules.cleanup").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.enabled").assertIsOn()
+        compose.onNodeWithTag("cleanup.builtins").performClick()
+        compose.onNodeWithTag("cleanup.common").assertTextContains("utm_source", substring = true)
+            .assertTextContains("msclkid", substring = true)
+        compose.onNodeWithTag("cleanup.sites").assertTextContains("bilibili.com", substring = true)
+            .assertTextContains("igsh", substring = true)
+        compose.onNodeWithTag("cleanup.builtins").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.common").assertDoesNotExist()
+        compose.onNodeWithTag("cleanup.save").performClick()
+        compose.onNodeWithTag("rules.cleanup").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.enabled").assertIsOn().performClick().assertIsOff()
+        compose.onNodeWithTag("cleanup.save").performClick()
+        compose.runOnIdle { assertFalse(ConfigStore(compose.activity).queryCleanup().enabled()) }
+        compose.onNodeWithTag("rules.cleanup").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.enabled").assertIsOff().performClick()
+        compose.onNodeWithTag("cleanup.save").performClick()
+        compose.runOnIdle {
+            val cleanup = ConfigStore(compose.activity).queryCleanup()
+            assertEquals("", cleanup.editorText())
+            assertEquals("https://youtu.be/abc", cleanup.clean("https://youtu.be/abc?si=1"))
+        }
+    }
+
+    @Test fun cleanupEditorValidatesBeforeSavingAndCanCancelWithoutChanges() {
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.behavior").performClick()
+        compose.onNodeWithTag("rules.cleanup").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.enabled").assertIsOn().performClick()
+        compose.onNodeWithTag("cleanup.rules").performScrollTo().performTextReplacement("article.example token")
+        compose.onNodeWithTag("cleanup.save").performClick()
+        compose.onNodeWithTag("cleanup.error").assertExists()
+        compose.onNodeWithTag("cleanup.cancel").performClick()
+        compose.runOnIdle { assertTrue(ConfigStore(compose.activity).queryCleanup().enabled()) }
+        compose.onNodeWithTag("rules.cleanup").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.enabled").assertIsOn()
+        compose.onNodeWithTag("cleanup.rules").performScrollTo().performTextReplacement("article.example extra")
+        compose.onNodeWithTag("cleanup.save").performClick()
+        compose.runOnIdle {
+            val cleanup = ConfigStore(compose.activity).queryCleanup()
+            assertEquals("article.example extra", cleanup.editorText())
+            assertEquals("https://article.example/", cleanup.clean("https://article.example/?utm_source=abc&extra=1"))
+        }
+    }
+
+    @Test fun timingPresetsPreviewBothStagesAndPreserveTheCustomDraft() {
+        compose.onNodeWithTag("nav.recognition").performClick()
+        openDragGroup("timing")
+        dragDialogNode("drag.recognitionDelay.up").performClick()
+        dragDialogNode("drag.preset.fast").performClick()
+        dragDialogNode("drag.recognitionDelay.value").assertTextContains("500 毫秒")
+        dragDialogNode("drag.dragDelay.value").assertTextContains("500 毫秒")
+        dragDialogNode("drag.estimate").assertTextContains("预计", substring = true)
+        dragDialogNode("drag.preset.standard").performClick()
+        dragDialogNode("drag.recognitionDelay.value").assertTextContains("2000 毫秒")
+        dragDialogNode("drag.preset.custom").performClick()
+        dragDialogNode("drag.recognitionDelay.value").assertTextContains("2050 毫秒")
+        closeDragDialog()
+        compose.runOnIdle { assertEquals(2000, ConfigStore(compose.activity).getDragSettings().recognitionDelayMillis) }
     }
 
     @Test fun dragDraftCanBeCancelledAndSavedWithFourIndependentActions() {
@@ -763,6 +843,37 @@ class MiuixSettingsScreenTest {
             val saved = ConfigStore(compose.activity).getDragSettings()
             assertTrue(saved.enabled); assertEquals(2_050, saved.dragDelayMillis)
         }
+    }
+
+    @Test fun appPolicySavesOnlyExplicitChoicesAndPreservesScopeAndGlobalTiming() {
+        compose.onNodeWithTag("nav.apps").performClick()
+        scopeNode("source_scope.policies").performClick()
+        compose.onNodeWithTag("policy.search").performTextReplacement("com.tencent.mm")
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("policy.app.com.tencent.mm").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("policy.app.com.tencent.mm").performClick()
+        fun choice(tag: String) {
+            compose.onNodeWithTag("policy.list").performScrollToNode(hasTestTag(tag))
+            compose.onNodeWithTag(tag).performClick()
+        }
+        choice("policy.ocr.off")
+        choice("policy.probe.on")
+        choice("policy.preset.fast")
+        choice("policy.dragDelay.inherit")
+        compose.onNodeWithTag("policy.save").performClick()
+        compose.runOnIdle {
+            val config = ConfigStore(compose.activity)
+            assertEquals(io.github.yudigaga.taplusbridge.config.AppPolicies.Overrides(false, true, 500, null),
+                config.appPolicies().get("com.tencent.mm"))
+            assertFalse(config.sourceScope().managed)
+            assertFalse(config.scopeLinkProbeEnabled())
+            assertEquals(2000, config.getDragSettings().recognitionDelayMillis)
+        }
+        compose.onNodeWithTag("policy.app.com.tencent.mm").performClick()
+        choice("policy.reset")
+        compose.onNodeWithTag("policy.save").performClick()
+        compose.runOnIdle { assertTrue(ConfigStore(compose.activity).appPolicies().packages().isEmpty()) }
     }
 
     @Test fun sourceScopeDraftCanBeCancelledWithoutTakingOverTheHostSettings() {
@@ -987,6 +1098,75 @@ class MiuixSettingsScreenTest {
         }
     }
 
+    @Test fun newlyAddedApplicationCanBeRemovedWithoutOpeningItsEditor() {
+        val target = "com.tencent.mm"
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.add").performClick()
+        compose.onNodeWithTag("editor.pick_target").performClick()
+        compose.onNodeWithTag("picker.search").performTextInput(target)
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("picker.$target").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("picker.$target").performClick()
+        compose.onNodeWithTag("editor.host").performTextInput("reader.example")
+        compose.onNodeWithTag("editor.save").performClick()
+        compose.onNodeWithTag("rule.row.reader.example.$target").assertDoesNotExist()
+        compose.onNodeWithTag("rule.delete.$target").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("确定").performClick()
+        compose.onNodeWithTag("rule.target.$target").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(RuleRepository(compose.activity).manualRules().isEmpty()) }
+    }
+
+    @Test fun deleteTargetFromItsCardCanBeCancelledAndRemovesOnlyItsManualRules() {
+        val target = "com.tencent.mm"
+        compose.runOnIdle {
+            val store = RuleRepository(compose.activity)
+            store.saveManualRule(-1, "*", "reader.example", target, "none", "")
+            store.saveManualRule(-1, "com.example.source", "ed2k:", target, "none", "")
+            store.saveManualRule(-1, "*", "reader.example", "com.coolapk.market", "none", "")
+        }
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.search").performTextInput("reader.example")
+        val delete = compose.onNodeWithTag("rule.delete.$target")
+        delete.performScrollTo().assertIsDisplayed()
+        capture("rule-delete")
+        delete.performClick()
+        compose.onNodeWithText("2 条手动规则", substring = true).assertIsDisplayed()
+        capture("rule-delete-confirm")
+        compose.onNodeWithText("取消").performClick()
+        compose.runOnIdle { assertEquals(3, RuleRepository(compose.activity).manualRules().size) }
+        delete.performScrollTo().performClick()
+        compose.onNodeWithText("确定").performClick()
+        compose.onNodeWithTag("rule.target.$target").assertDoesNotExist()
+        compose.onNodeWithTag("rule.row.reader.example.com.coolapk.market").assertExists()
+        compose.runOnIdle {
+            val store = RuleRepository(compose.activity)
+            assertEquals("com.coolapk.market", store.manualRules().single().targetPackage)
+            assertTrue(store.effectiveRules().none { it.targetPackage == target })
+        }
+    }
+
+    @Test fun deletingManualRulesFromAMixedCardKeepsTheOnlineTargetAndItsSwitch() {
+        val target = "com.coolapk.market"
+        compose.runOnIdle {
+            val store = RuleRepository(compose.activity)
+            store.saveManualRule(-1, "*", "reader.example", target, "none", "")
+            store.setTargetEnabled(target, false)
+        }
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.search").performTextInput("coolapk")
+        compose.onNodeWithTag("rule.delete.$target").performScrollTo().performClick()
+        compose.onNodeWithText("保留 1 条在线规则", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("确定").performClick()
+        compose.onNodeWithTag("rule.row.coolapk.com.$target").assertExists()
+        compose.onNodeWithTag("rule.delete.$target").assertDoesNotExist()
+        compose.onNodeWithTag("rule.row.reader.example.$target").assertDoesNotExist()
+        compose.runOnIdle {
+            val store = RuleRepository(compose.activity)
+            assertTrue(store.manualRules().isEmpty())
+            assertEquals(32, store.onlineRules().size)
+            assertTrue(target in store.disabledTargets())
+        }
+    }
+
     @Test fun ruleEditorSavesSourceAndUsesSameMatcherAsOpening() {
         compose.onNodeWithTag("nav.rules").performClick()
         compose.onNodeWithTag("rules.add").performClick()
@@ -1010,6 +1190,12 @@ class MiuixSettingsScreenTest {
         compose.onNodeWithTag("preview.check").performScrollTo().performClick()
         compose.onNodeWithTag("preview.result").assertTextContains("酷安", substring = true)
         capture("preview-light")
+        compose.onNodeWithTag("preview.source").performTextReplacement("com.example.other")
+        compose.onNodeWithTag("preview.result").assertDoesNotExist()
+        compose.onNodeWithTag("preview.check").performScrollTo().performClick()
+        compose.onNodeWithTag("preview.result").assertExists()
+        compose.onNodeWithTag("preview.url").performTextReplacement("https://other.example/")
+        compose.onNodeWithTag("preview.result").assertDoesNotExist()
     }
 
     @Test fun unfinishedRuleHostSurvivesActivityStateRestorationWithoutSavingARule() {

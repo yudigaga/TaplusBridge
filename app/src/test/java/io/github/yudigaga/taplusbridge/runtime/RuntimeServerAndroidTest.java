@@ -17,6 +17,8 @@ import android.provider.Settings;
 import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
 import io.github.yudigaga.taplusbridge.bridge.LaunchPlanner;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.AppPolicies;
+import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.DragSettings;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
 import io.github.yudigaga.taplusbridge.rules.RuleRepository;
@@ -496,6 +498,7 @@ public final class RuntimeServerAndroidTest {
         JSONObject legacy=new JSONObject(stored.getString(RuntimeSnapshot.KEY,null));
         legacy.remove(ConfigStore.CLOUD_LINK_HANDOFF_KEY);
         legacy.remove("routing_identity");
+        legacy.remove(AppPolicies.KEY);
         legacy.put("native",true).put("independent",true).put("mode","ROOT").put("rules",new JSONArray());
         legacy.put("schema",1);legacy.remove(SourceScopePolicy.KEY);legacy.remove(ConfigStore.SCOPE_CAPTURE_KEY);legacy.remove(ConfigStore.SCOPE_LINK_PROBE_KEY);
         legacy.remove(DragSettings.KEY);legacy.remove(io.github.yudigaga.taplusbridge.config.RecognitionChannels.KEY);
@@ -506,6 +509,31 @@ public final class RuntimeServerAndroidTest {
         assertEquals(previous,Settings.Global.getString(context.getContentResolver(),SourceScopePublisher.KEY));
     }
 
+    @Test public void appChoicesControlProbeAndOcrOnlyForAllowedSourceAndInvalidatePendingArm() {
+        config.setRecognitionChannel(RecognitionChannels.Channel.OCR,false);
+        config.setAppPolicies(AppPolicies.empty().with(SOURCE,new AppPolicies.Overrides(true,true,500,500)));
+        config.saveSourceScope(SourceScopePolicy.Mode.WHITELIST,List.of(),List.of(SOURCE));
+        publish();
+        Bundle source=new Bundle();source.putString("source",SOURCE);
+        Bundle other=new Bundle();other.putString("source","com.tencent.mobileqq");
+        assertTrue(server.handle(HOST_UID,"source_scope",source).getBoolean("scope_link_probe_enabled"));
+        assertFalse(server.handle(HOST_UID,"source_scope",other).getBoolean("scope_link_probe_enabled"));
+        assertTrue(server.handle(HOST_UID,"capture_available",source).getBoolean("enabled"));
+        assertEquals(500,server.handle(HOST_UID,"capture_available",source).getInt("recognition_delay"));
+        assertEquals(2000,server.handle(HOST_UID,"capture_available",other).getInt("recognition_delay"));
+        assertTrue(RecognitionChannels.parse(server.handle(HOST_UID,"recognition_channels",source)
+                .getString("channels")).enabled(RecognitionChannels.Channel.OCR));
+        Bundle armed=server.handle(HOST_UID,"probe_arm",source);
+        assertNotNull(armed.getString("nonce"));
+        config.setScopeLinkProbeEnabled(true);
+        config.saveSourceScope(SourceScopePolicy.Mode.BLACKLIST,List.of(SOURCE),List.of());
+        publish();
+        assertFalse(server.handle(HOST_UID,"capture_available",source).getBoolean("enabled"));
+        assertFalse(RecognitionChannels.parse(server.handle(HOST_UID,"recognition_channels",source)
+                .getString("channels")).enabled(RecognitionChannels.Channel.OCR));
+        assertNull(server.handle(HOST_UID,"probe_arm",source).getString("nonce"));
+        assertNull(server.systemCall(0,"capture_take",armed));
+    }
     @Test public void sourceScopeWorksWithoutSystemLinkRouting()throws Exception {
         assertTrue(config.saveSourceScope(SourceScopePolicy.Mode.BLACKLIST,List.of(SOURCE),List.of()));
         publish();

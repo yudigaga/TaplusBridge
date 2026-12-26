@@ -30,6 +30,9 @@ public final class RuleConfigTransfer {
         } catch (JSONException invalid) { throw new IllegalArgumentException("transfer-json", invalid); }
     }
     public static List<LinkRuleEntry> importJson(String json) throws TransferException {
+        return read(json, true);
+    }
+    static List<LinkRuleEntry> read(String json, boolean deduplicate) throws TransferException {
         try {
             RuleJsonCodec.requireSize(json);
             RuleJsonCodec.requireSyntax(json);
@@ -41,7 +44,8 @@ public final class RuleConfigTransfer {
                 throw new IllegalArgumentException("不支持的规则文件版本");
             Object array = root.get("rules");
             if (!(array instanceof JSONArray rules)) throw new IllegalArgumentException("缺少 rules 数组");
-            return RuleJsonCodec.readArray(rules, LinkRuleEntry.SOURCE_MANUAL);
+            return deduplicate ? RuleJsonCodec.readArray(rules, LinkRuleEntry.SOURCE_MANUAL)
+                    : RuleJsonCodec.readRows(rules, LinkRuleEntry.SOURCE_MANUAL);
         } catch (JSONException | IllegalArgumentException invalid) {
             throw new TransferException("规则文件无效：仅支持 IceBridge v1 数据规则，最多768条、96个域名、1MB", invalid);
         }

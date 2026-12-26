@@ -1,6 +1,7 @@
 package io.github.yudigaga.taplusbridge.drag;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
@@ -11,6 +12,7 @@ import android.graphics.Shader;
 import android.text.TextPaint;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import java.util.HashMap;
 import java.util.Map;
 
 /** Four inward-moving glass targets and a content preview that follows the active finger. */
@@ -22,8 +24,14 @@ public final class RainbowDragView extends View {
     private final Path path = new Path();
     private final RectF rect = new RectF();
     private final float density, width, height, originX, originY;
-    private final float fontScale;
-    private final DragGlassPalette palette;
+    private float fontScale;
+    private DragGlassPalette palette;
+    private record Label(String value, float width) { }
+    private final Map<String, Label> labels = new HashMap<>(), hints = new HashMap<>();
+    private String[] previewLines;
+    private float labelHeight, hintHeight, previewHeight;
+    private Shader iconGlass, labelGlass, hintGlass, previewGlass;
+    private final RectF thumb = new RectF();
     private final Map<String, String> actions;
     private final DragContactFeedback feedback = new DragContactFeedback();
     private String caption;
@@ -31,14 +39,12 @@ public final class RainbowDragView extends View {
     private boolean showPreview = true;
     private float fingerX, fingerY;
     private EdgeDragTarget.Contact contact;
-    private final Shader horizontal, vertical;
+    private Shader horizontal, vertical;
 
     public RainbowDragView(Context context, float width, float height, float density, float originX, float originY,
                            Map<String, String> actions, String caption, Bitmap image) {
         super(context);
         this.width = width; this.height = height; this.density = density;
-        this.fontScale = context.getResources().getConfiguration().fontScale;
-        this.palette = DragGlassPalette.from(context);
         this.originX = this.fingerX = originX; this.originY = this.fingerY = originY;
         this.actions = Map.copyOf(actions);
         this.caption = caption == null || caption.isBlank() ? image == null ? "已识别内容" : "图片" : caption.substring(0, Math.min(100, caption.length()));
@@ -48,11 +54,60 @@ public final class RainbowDragView extends View {
                     Math.max(1, Math.round(image.getHeight() * scale)), true);
             thumbnail = resized == image ? image.copy(Bitmap.Config.ARGB_8888, false) : resized;
         }
+        configure(context.getResources().getConfiguration());
+        setClickable(true); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        contact = EdgeDragTarget.at(originX, originY, originX, originY, width, height, density);
+    }
+
+    private void configure(Configuration config) {
+        fontScale = config.fontScale;
+        palette = DragGlassPalette.from(config);
         int[] tint = {palette.getAccentSoft(), palette.getAccent(), palette.getAccentSoft()};
         horizontal = new LinearGradient(0, 0, width, 0, tint, null, Shader.TileMode.CLAMP);
         vertical = new LinearGradient(0, 0, height, 0, tint, null, Shader.TileMode.CLAMP);
-        setClickable(true); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        contact = EdgeDragTarget.at(originX, originY, originX, originY, width, height, density);
+        text.setTextSize(12 * density * fontScale);
+        labelHeight = Math.max(28 * density, text.getFontSpacing() + 10 * density);
+        text.setTextSize(13 * density * fontScale);
+        hintHeight = Math.max(40 * density, text.getFontSpacing() + 20 * density);
+        previewHeight = Math.max(72, 36 + 28 * fontScale) * density;
+        iconGlass = glass(48 * density);
+        labelGlass = glass(labelHeight);
+        hintGlass = glass(hintHeight);
+        previewGlass = glass(previewHeight);
+        resetText();
+    }
+
+    private Shader glass(float size) {
+        return new LinearGradient(0, 0, 0, size, palette.getSurface(), palette.getSurfaceBottom(), Shader.TileMode.CLAMP);
+    }
+
+    @Override protected void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        configure(config);
+        invalidate();
+    }
+
+    @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+        super.onSizeChanged(w, h, oldW, oldH);
+        if (w != oldW) resetText();
+    }
+
+    private void resetText() {
+        labels.clear();
+        hints.clear();
+        previewLines = null;
+    }
+
+    private Label layout(String action, boolean hint) {
+        Map<String, Label> cache = hint ? hints : labels;
+        Label cached = cache.get(action);
+        if (cached != null) return cached;
+        String value = hint ? "none".equals(action) ? "拖向操作区域 · 接触后松手" : "松手" + label(action) : label(action);
+        float available = Math.max(0, Math.min(width, getWidth()) - (hint ? 64 : 48) * density);
+        value = android.text.TextUtils.ellipsize(value, text, available, android.text.TextUtils.TruncateAt.END).toString();
+        Label result = new Label(value, text.measureText(value) + (hint ? 32 : 18) * density);
+        cache.put(action, result);
+        return result;
     }
 
     public void update(float x, float y, boolean haptic) {
@@ -66,8 +121,11 @@ public final class RainbowDragView extends View {
     }
 
     public void updateCaption(String value) {
-        caption = value == null || value.isBlank() ? thumbnail == null ? "已识别内容" : "图片"
+        String next = value == null || value.isBlank() ? thumbnail == null ? "已识别内容" : "图片"
                 : value.substring(0, Math.min(100, value.length()));
+        if (caption.equals(next)) return;
+        caption = next;
+        previewLines = null;
         invalidate();
     }
 
@@ -79,17 +137,15 @@ public final class RainbowDragView extends View {
         for (String side : SIDES) drawEdge(canvas, side);
         if (showPreview) drawPreview(canvas);
         String side = contact.touching();
-        String message = side != null && !"none".equals(actions.get(side)) ? "松手" + label(actions.get(side)) : "拖向操作区域 · 接触后松手";
+        String action = side == null ? "none" : actions.getOrDefault(side, "none");
         text.setTextSize(13 * density * fontScale); text.setTextAlign(Paint.Align.CENTER);
-        message = android.text.TextUtils.ellipsize(message, text, Math.max(0, width - 64 * density),
-                android.text.TextUtils.TruncateAt.END).toString();
+        Label hint = layout(action, true);
         float hintY = Math.min(height - 80 * density, height * .72f);
-        float hintWidth = Math.min(width - 32 * density, text.measureText(message) + 32 * density);
-        float hintHeight = Math.max(40 * density, text.getFontSpacing() + 20 * density);
+        float hintWidth = Math.min(width - 32 * density, hint.width());
         rect.set((width - hintWidth) / 2, hintY - hintHeight / 2, (width + hintWidth) / 2, hintY + hintHeight / 2);
-        drawGlass(canvas, rect, hintHeight / 2, side != null && !"none".equals(actions.get(side)));
+        drawGlass(canvas, rect, hintHeight / 2, hintGlass, !"none".equals(action));
         text.setColor(palette.getForeground());
-        canvas.drawText(message, width / 2, hintY - (text.ascent() + text.descent()) / 2, text);
+        canvas.drawText(hint.value(), width / 2, hintY - (text.ascent() + text.descent()) / 2, text);
         canvas.restoreToCount(save);
     }
 
@@ -132,15 +188,13 @@ public final class RainbowDragView extends View {
             else cy = previewY - 70 * density > 28 * density ? previewY - 70 * density : previewY + 70 * density;
         }
         rect.set(cx - 24 * density, cy - 24 * density, cx + 24 * density, cy + 24 * density);
-        drawGlass(canvas, rect, 24 * density, touching && enabled);
+        drawGlass(canvas, rect, 24 * density, iconGlass, touching && enabled);
         paint.setColor(enabled ? palette.getAccent() : palette.getSecondary());
         icon(canvas, action, cx, cy);
         text.setTextSize(12 * density * fontScale); text.setColor(enabled ? palette.getForeground() : palette.getSecondary()); text.setTextAlign(Paint.Align.CENTER);
         if (!touching) {
-            String title = android.text.TextUtils.ellipsize(label(action), text, Math.max(0, width - 48 * density),
-                    android.text.TextUtils.TruncateAt.END).toString();
-            float labelWidth = text.measureText(title) + 18 * density;
-            float labelHeight = Math.max(28 * density, text.getFontSpacing() + 10 * density);
+            Label title = layout(action, false);
+            float labelWidth = title.width();
             float labelX = Math.max(labelWidth / 2 + 4 * density,
                     Math.min(width - labelWidth / 2 - 4 * density, cx));
             float labelY = cy + 24 * density + labelHeight / 2 + 4 * density;
@@ -148,49 +202,60 @@ public final class RainbowDragView extends View {
                 labelY = cy - 24 * density - labelHeight / 2 - 4 * density;
             rect.set(labelX - labelWidth / 2, labelY - labelHeight / 2,
                     labelX + labelWidth / 2, labelY + labelHeight / 2);
-            drawGlass(canvas, rect, labelHeight / 2, false);
-            canvas.drawText(title, labelX, labelY - (text.ascent() + text.descent()) / 2, text);
+            drawGlass(canvas, rect, labelHeight / 2, labelGlass, false);
+            canvas.drawText(title.value(), labelX, labelY - (text.ascent() + text.descent()) / 2, text);
         }
     }
 
     private void drawPreview(Canvas canvas) {
-        float halfWidth = 72 * density, halfHeight = Math.max(36, 18 + 14 * fontScale) * density;
+        float halfWidth = 72 * density, halfHeight = previewHeight / 2;
         float cx = Math.max(halfWidth, Math.min(width - halfWidth, fingerX));
         float cy = Math.max(halfHeight, Math.min(height - halfHeight, fingerY));
         rect.set(cx - halfWidth, cy - halfHeight, cx + halfWidth, cy + halfHeight);
-        drawGlass(canvas, rect, 20 * density, false);
+        drawGlass(canvas, rect, 20 * density, previewGlass, false);
         float left = rect.left + 12 * density;
         if (thumbnail != null && !thumbnail.isRecycled()) {
-            RectF thumb = new RectF(left, rect.top + 12 * density, left + 48 * density, rect.bottom - 12 * density);
+            thumb.set(left, rect.top + 12 * density, left + 48 * density, rect.bottom - 12 * density);
             int save = canvas.save(); path.reset(); path.addRoundRect(thumb, 6 * density, 6 * density, Path.Direction.CW);
             canvas.clipPath(path); paint.setAlpha(235); canvas.drawBitmap(thumbnail, null, thumb, paint);
             paint.setAlpha(255); canvas.restoreToCount(save); left += 56 * density;
         }
         text.setTextAlign(Paint.Align.LEFT); text.setTextSize(12 * density * fontScale); text.setColor(palette.getForeground());
+        if (previewLines == null) previewLines = wrap((thumbnail == null ? 122 : 66) * density);
+        for (int row = 0; row < previewLines.length && previewLines[row] != null; row++) {
+            canvas.drawText(previewLines[row], left, rect.top + 12 * density - text.ascent() + row * text.getFontSpacing(), text);
+        }
+    }
+
+    private String[] wrap(float available) {
+        String[] lines = new String[2];
         String value = caption.replace('\n', ' ').replace('\r', ' ');
-        float available = rect.right - 10 * density - left;
         for (int row = 0; row < 2 && !value.isEmpty(); row++) {
             int count = text.breakText(value, true, available, null);
             if (count == 0) break;
             String line = value.substring(0, count); value = value.substring(count);
             if (row == 1 && !value.isEmpty()) line = android.text.TextUtils.ellipsize(line + "…", text, available,
                     android.text.TextUtils.TruncateAt.END).toString();
-            canvas.drawText(line, left, rect.top + 12 * density - text.ascent() + row * text.getFontSpacing(), text);
+            lines[row] = line;
         }
+        return lines;
     }
 
-    private void drawGlass(Canvas canvas, RectF bounds, float radius, boolean selected) {
+    private void drawGlass(Canvas canvas, RectF bounds, float radius, Shader glass, boolean selected) {
         paint.setStyle(Paint.Style.FILL); paint.setShader(null); paint.setAlpha(255);
         paint.setColor(selected ? palette.getSelected() : palette.getSurface());
-        if (!selected) paint.setShader(new LinearGradient(bounds.left, bounds.top, bounds.left, bounds.bottom,
-                palette.getSurface(), palette.getSurfaceBottom(), Shader.TileMode.CLAMP));
+        if (!selected) paint.setShader(glass);
+        // Move the canvas so each cached vertical gradient stays in local plate coordinates.
+        int save = canvas.save();
+        canvas.translate(0, bounds.top);
         paint.setShadowLayer(12 * density, 0, 4 * density, palette.getShadow());
-        canvas.drawRoundRect(bounds, radius, radius, paint);
+        canvas.drawRoundRect(bounds.left, 0, bounds.right, bounds.height(), radius, radius, paint);
         paint.clearShadowLayer(); paint.setShader(null);
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(density);
         paint.setColor(selected ? palette.getAccent() : palette.getOutline());
-        canvas.drawRoundRect(bounds, radius, radius, paint);
+        canvas.drawRoundRect(bounds.left, 0, bounds.right, bounds.height(), radius, radius, paint);
         paint.setStyle(Paint.Style.FILL);
+        canvas.restoreToCount(save);
     }
 
     private void icon(Canvas canvas, String action, float cx, float cy) {
@@ -200,7 +265,7 @@ public final class RainbowDragView extends View {
         switch (action) {
             case "share" -> {
                 canvas.drawLine(6,12,18,5,paint); canvas.drawLine(6,12,18,19,paint);
-                for (float[] p : new float[][]{{5,12},{19,4},{19,20}}) canvas.drawCircle(p[0],p[1],2.5f,paint);
+                canvas.drawCircle(5,12,2.5f,paint); canvas.drawCircle(19,4,2.5f,paint); canvas.drawCircle(19,20,2.5f,paint);
             }
             case "browser" -> {
                 canvas.drawCircle(12,12,10,paint); canvas.drawOval(7,2,17,22,paint);
@@ -226,7 +291,8 @@ public final class RainbowDragView extends View {
                 path.quadTo(2,3,2,6);path.lineTo(2,17);canvas.drawPath(path,paint);
             }
             case "portal" -> {
-                for (int x : new int[]{3,14}) for (int y : new int[]{3,14}) canvas.drawRoundRect(x,y,x+7,y+7,2,2,paint);
+                for (int x = 3; x <= 14; x += 11) for (int y = 3; y <= 14; y += 11)
+                    canvas.drawRoundRect(x,y,x+7,y+7,2,2,paint);
             }
             default -> { canvas.drawCircle(12,12,9,paint);canvas.drawLine(6,18,18,6,paint); }
         }

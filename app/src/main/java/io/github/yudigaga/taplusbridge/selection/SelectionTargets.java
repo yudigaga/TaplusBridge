@@ -18,14 +18,16 @@ public final class SelectionTargets {
     final Bitmap browserIcon, translationIcon;
     final boolean browserConfigured, translationConfigured;
     private final ComponentName translationComponent;
+    private final SelectionCleanup cleanup;
 
     private SelectionTargets(String browserPackage, String browserTitle, Bitmap browserIcon,
             ComponentName translationComponent, String translationAction, String translationTitle, Bitmap translationIcon,
-            boolean browserConfigured, boolean translationConfigured) {
+            boolean browserConfigured, boolean translationConfigured, SelectionCleanup cleanup) {
         this.browserPackage = browserPackage; this.browserTitle = browserTitle; this.browserIcon = browserIcon;
         this.translationComponent = translationComponent; this.translationAction = translationAction;
         this.translationTitle = translationTitle; this.translationIcon = translationIcon;
         this.browserConfigured = browserConfigured; this.translationConfigured = translationConfigured;
+        this.cleanup = cleanup;
     }
     public static SelectionTargets parse(Bundle response) {
         try {
@@ -36,12 +38,17 @@ public final class SelectionTargets {
             String browser = null, browserTitle = null, translationTitle = null, action = null;
             Bitmap browserIcon = null, translationIcon = null;
             ComponentName component = null;
+            SelectionCleanup cleanup = null;
             if (response.containsKey("browser_package")) {
                 if (!browserConfigured) return null;
                 expected.addAll(Set.of("browser_package", "browser_title", "browser_icon"));
                 Object raw = response.get("browser_package");
                 if (!(raw instanceof String target) || !HostPolicy.validTarget(target)) return null;
                 browser = target; browserTitle = title(response, "browser_title"); browserIcon = icon(response, "browser_icon");
+                if (response.containsKey(SelectionCleanup.KEY)) {
+                    expected.add(SelectionCleanup.KEY);
+                    cleanup = new SelectionCleanup(response.get(SelectionCleanup.KEY));
+                }
             }
             if (response.containsKey("translation_component")) {
                 if (!translationConfigured) return null;
@@ -56,7 +63,7 @@ public final class SelectionTargets {
             }
             if (!expected.equals(response.keySet())) return null;
             return new SelectionTargets(browser, browserTitle, browserIcon, component, action, translationTitle, translationIcon,
-                    browserConfigured, translationConfigured);
+                    browserConfigured, translationConfigured, cleanup);
         } catch (RuntimeException malformed) { return null; }
     }
     public Intent translationIntent(String text) {
@@ -69,9 +76,10 @@ public final class SelectionTargets {
         return intent;
     }
     public Intent browserIntent(String url) {
-        return browserPackage == null || !RouteLink.validHttp(url) ? null
-                : new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
-                        .setPackage(browserPackage).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (browserPackage == null || !RouteLink.validHttp(url)) return null;
+        String destination = cleanup == null ? url : cleanup.clean(url);
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(destination)).addCategory(Intent.CATEGORY_BROWSABLE)
+                .setPackage(browserPackage).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
     boolean hasTranslation() { return translationComponent != null; }
     boolean hasBrowser() { return browserPackage != null; }

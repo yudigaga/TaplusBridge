@@ -171,6 +171,26 @@ public final class RuleRepository {
             commit(prefs.edit().putString(MANUAL, RuleJsonCodec.encode(safe)));
         }
     }
+    public void validateRestore(List<LinkRuleEntry> manual, Set<String> disabled) {
+        if (manual.stream().anyMatch(row -> !LinkRuleEntry.SOURCE_MANUAL.equals(row.source))
+                || !disabled.stream().allMatch(RuleRepository::validTarget))
+            throw new IllegalArgumentException("备份中的规则或目标应用无效");
+        validateCombined(manual, onlineRules());
+    }
+    public void restoreUserRules(List<LinkRuleEntry> manual, Set<String> disabled, Runnable saveSettings) {
+        synchronized (STORE_LOCK) {
+            validateRestore(manual, disabled);
+            String previous = prefs.getString(MANUAL, null);
+            Set<String> switches = prefs.getStringSet(DISABLED, null);
+            commit(prefs.edit().putString(MANUAL, RuleJsonCodec.encode(manual)).putStringSet(DISABLED, disabled));
+            try { saveSettings.run(); }
+            catch (RuntimeException failure) {
+                SharedPreferences.Editor rollback = prefs.edit().putString(MANUAL, previous).putStringSet(DISABLED, switches);
+                if (!rollback.commit()) throw new IllegalStateException("规则已还原到内存，磁盘保存未确认", failure);
+                throw failure;
+            }
+        }
+    }
     public void saveManualRule(int index, String source, String host, String target, String conversion, String note) {
         List<String> hosts = RuleSchema.normalizeUserHosts(host);
         if (hosts.size() != 1) throw new IllegalArgumentException("单条规则请填写一个域名");
@@ -187,6 +207,18 @@ public final class RuleRepository {
         synchronized (STORE_LOCK) {
             List<LinkRuleEntry> rules = new ArrayList<>(manual().rules); checkIndex(index, rules.size());
             rules.remove(index); replaceManualRules(rules);
+        }
+    }
+    public void deleteManualRulesForTarget(String target, List<LinkRuleEntry> expected) {
+        synchronized (STORE_LOCK) {
+            List<LinkRuleEntry> selected = new ArrayList<>(), remaining = new ArrayList<>();
+            for (LinkRuleEntry rule : manual().rules) {
+                if (rule.targetPackage.equals(target)) selected.add(rule);
+                else remaining.add(rule);
+            }
+            if (selected.isEmpty() || !selected.equals(expected))
+                throw new IllegalStateException("该应用的手动规则已变化，请核对后重新删除");
+            replaceManualRules(remaining);
         }
     }
     public void saveManualRulesForTarget(String target, String source, String hostText, String conversion, String note) {
@@ -207,13 +239,50 @@ public final class RuleRepository {
         synchronized (STORE_LOCK) { commit(prefs.edit().putString(MANUAL, "[]").putStringSet(DISABLED, Collections.emptySet())); }
     }
     public String exportManualRules() { return RuleConfigTransfer.exportJson(manualRules()); }
-    public int importManualRules(String json) throws RuleConfigTransfer.TransferException {
-        List<LinkRuleEntry> imported = RuleConfigTransfer.importJson(json);
+    public record ImportPreview(List<LinkRuleEntry> before, List<LinkRuleEntry> additions,
+                                List<LinkRuleEntry> duplicates, List<String> conflicts) { }
+
+    public ImportPreview previewImport(String json) throws RuleConfigTransfer.TransferException {
+        List<LinkRuleEntry> rows = RuleConfigTransfer.read(json, false);
         synchronized (STORE_LOCK) {
-            int previous = manual().rules.size();
-            List<LinkRuleEntry> merged = new ArrayList<>(manual().rules); merged.addAll(imported);
-            replaceManualRules(merged); return manual().rules.size() - previous;
+            List<LinkRuleEntry> before = manual().rules;
+            Set<String> seen = new HashSet<>();
+            for (LinkRuleEntry rule : before) seen.add(RuleSchema.key(rule));
+            List<LinkRuleEntry> additions = new ArrayList<>(), duplicates = new ArrayList<>();
+            for (LinkRuleEntry row : rows)
+                (seen.add(RuleSchema.key(row)) ? additions : duplicates).add(row);
+            List<LinkRuleEntry> merged = new ArrayList<>(before);
+            merged.addAll(additions);
+            validateCombined(merged, onlineRules());
+            RuleJsonCodec.encode(merged);
+            // Manual rules tie only when the source and host (or protocol) are identical.
+            record Condition(String source, String host) { }
+            Map<Condition, Set<String>> targets = new LinkedHashMap<>();
+            for (LinkRuleEntry row : additions)
+                targets.put(new Condition(row.sourcePackage, row.host), new LinkedHashSet<>());
+            for (LinkRuleEntry row : merged) {
+                Set<String> group = targets.get(new Condition(row.sourcePackage, row.host));
+                if (group != null) group.add(row.targetPackage);
+            }
+            List<String> conflicts = new ArrayList<>();
+            targets.forEach((condition, packages) -> {
+                if (packages.size() > 1) conflicts.add(condition.source + " · " + condition.host + " → " + String.join("、", packages));
+            });
+            return new ImportPreview(List.copyOf(before), List.copyOf(additions), List.copyOf(duplicates), List.copyOf(conflicts));
         }
+    }
+    public int confirmImport(ImportPreview preview) {
+        synchronized (STORE_LOCK) {
+            if (!manual().rules.equals(preview.before)) throw new IllegalStateException("手动规则已变化，请重新导入");
+            if (preview.additions.isEmpty()) return 0;
+            List<LinkRuleEntry> merged = new ArrayList<>(preview.before);
+            merged.addAll(preview.additions);
+            replaceManualRules(merged);
+            return preview.additions.size();
+        }
+    }
+    public int importManualRules(String json) throws RuleConfigTransfer.TransferException {
+        return confirmImport(previewImport(json));
     }
 
     public static final class OnlineState {

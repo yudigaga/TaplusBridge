@@ -40,14 +40,7 @@ public final class TranslationSettings {
     }
 
     public void validate() {
-        if (mode == Mode.APP) {
-            ComponentName component = ComponentName.unflattenFromString(appComponent);
-            if (component == null || !component.getPackageName().matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
-                    || !component.getClassName().matches("[A-Za-z_$][A-Za-z0-9_$.]*")
-                    || Set.of(BridgeContract.APP_PACKAGE, BridgeContract.HOST_PACKAGE).contains(component.getPackageName())
-                    || !Set.of("android.intent.action.TRANSLATE", Intent.ACTION_PROCESS_TEXT, Intent.ACTION_SEND).contains(appAction))
-                throw invalid("请选择可用的翻译应用");
-        } else if (mode == Mode.AI) {
+        if (mode == Mode.AI) {
             URI address;
             try { address = URI.create(endpoint); }
             catch (IllegalArgumentException malformed) { throw invalid("请填写完整的 HTTPS 翻译接口地址"); }
@@ -56,6 +49,19 @@ public final class TranslationSettings {
                     || address.getPort() < -1 || address.getPort() == 0 || address.getRawPath() == null || address.getRawPath().isEmpty())
                 throw invalid("请填写完整的 HTTPS 翻译接口地址");
             if (apiKey.isBlank() || hasControl(apiKey)) throw invalid("请填写有效的 API Key");
+        }
+        validatePortable();
+    }
+
+    public void validatePortable() {
+        if (mode == Mode.APP) {
+            ComponentName component = ComponentName.unflattenFromString(appComponent);
+            if (component == null || !component.getPackageName().matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
+                    || !component.getClassName().matches("[A-Za-z_$][A-Za-z0-9_$.]*")
+                    || Set.of(BridgeContract.APP_PACKAGE, BridgeContract.HOST_PACKAGE).contains(component.getPackageName())
+                    || !Set.of("android.intent.action.TRANSLATE", Intent.ACTION_PROCESS_TEXT, Intent.ACTION_SEND).contains(appAction))
+                throw invalid("请选择可用的翻译应用");
+        } else if (mode == Mode.AI) {
             if (model.isBlank() || hasControl(model)) throw invalid("请填写模型名称");
             if (targetLanguage.isBlank() || hasControl(targetLanguage)) throw invalid("请填写目标语言");
         }

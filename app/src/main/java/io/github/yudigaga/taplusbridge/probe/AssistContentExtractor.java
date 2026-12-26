@@ -17,18 +17,31 @@ public final class AssistContentExtractor {
     static final int MAX_NODES = 512, MAX_DEPTH = 32, MAX_WINDOWS = 8;
     private AssistContentExtractor() { }
 
-    public static SystemAssistContent.Result extract(AssistStructure structure, ScopeCaptureWindow.Snapshot target) {
-        if (structure == null || target == null || target.display != 0) return SystemAssistContent.Result.EMPTY;
+    enum EmptyReason {
+        WINDOW_UNAVAILABLE("window_unavailable"),
+        NO_USABLE_SELECTION("no_usable_selection"),
+        PADDING_LINK_SUPPRESSED("padding_link_suppressed");
+
+        final String code;
+        EmptyReason(String code) { this.code = code; }
+    }
+
+    record Extraction(SystemAssistContent.Result result, EmptyReason emptyReason) {
+        Extraction(SystemAssistContent.Result result) { this(result, null); }
+    }
+
+    static Extraction extract(AssistStructure structure, ScopeCaptureWindow.Snapshot target) {
+        if (structure == null || target == null || target.display != 0) return empty(EmptyReason.WINDOW_UNAVAILABLE);
         List<Window> windows = new ArrayList<>();
         int count = structure.getWindowNodeCount();
-        if (count < 1 || count > MAX_WINDOWS) return SystemAssistContent.Result.EMPTY;
+        if (count < 1 || count > MAX_WINDOWS) return empty(EmptyReason.WINDOW_UNAVAILABLE);
         for (int i = 0; i < count; i++) {
             AssistStructure.WindowNode window = structure.getWindowNodeAt(i);
             AssistStructure.ViewNode root = window.getRootViewNode();
             windows.add(new Window(window.getLeft(), window.getTop(), window.getWidth(), window.getHeight(),
                     window.getDisplayId(), root == null ? null : new StructureNode(root)));
         }
-        return extract(windows, target.bounds.left, target.bounds.top, target.bounds.width(), target.bounds.height(),
+        return inspect(windows, target.bounds.left, target.bounds.top, target.bounds.width(), target.bounds.height(),
                 target.x, target.y);
     }
 
@@ -36,8 +49,14 @@ public final class AssistContentExtractor {
         int left(); int top(); int width(); int height(); int scrollX(); int scrollY();
         boolean visible(); boolean blocked(); int inputType(); String className(); CharSequence text();
         List<String> hrefs(); int children(); Node child(int index);
+        default Translation translation() { return Translation.NONE; }
+        default boolean assistBlocked() { return blocked(); }
         default boolean editable() { return false; }
         default CharSequence description() { return null; }
+    }
+
+    record Translation(int x, int y) {
+        static final Translation NONE = new Translation(0, 0);
     }
     record Window(int left, int top, int width, int height, int display, Node root) {
         Window(int left, int top, int width, int height, Node root) { this(left, top, width, height, 0, root); }
@@ -45,11 +64,15 @@ public final class AssistContentExtractor {
 
     static SystemAssistContent.Result extract(List<Window> windows, int left, int top, int width, int height,
                                                float rawX, float rawY) {
+        return inspect(windows, left, top, width, height, rawX, rawY).result();
+    }
+
+    static Extraction inspect(List<Window> windows, int left, int top, int width, int height, float rawX, float rawY) {
         if (windows == null || windows.size() > MAX_WINDOWS || !Float.isFinite(rawX) || !Float.isFinite(rawY)
                 || width <= 0 || height <= 0)
-            return SystemAssistContent.Result.EMPTY;
+            return empty(EmptyReason.WINDOW_UNAVAILABLE);
         Bounds expected = new Bounds(left, top, (long) left + width, (long) top + height);
-        if (!expected.contains(rawX, rawY)) return SystemAssistContent.Result.EMPTY;
+        if (!expected.contains(rawX, rawY)) return empty(EmptyReason.WINDOW_UNAVAILABLE);
         Window selected = null;
         Bounds selectedBounds = null;
         for (Window window : windows) {
@@ -58,21 +81,33 @@ public final class AssistContentExtractor {
             // Framework window origins exclude the root's own left/top; keep their exact sum.
             Bounds actual = bounds(window.root, window.left, window.top);
             if (actual.area() <= 0 || !expected.contains(actual) || !actual.contains(rawX, rawY)) continue;
-            if (selected != null) return SystemAssistContent.Result.EMPTY;
+            if (selected != null) return empty(EmptyReason.WINDOW_UNAVAILABLE);
             selected = window; selectedBounds = actual;
         }
-        if (selected == null) return SystemAssistContent.Result.EMPTY;
+        if (selected == null) return empty(EmptyReason.WINDOW_UNAVAILABLE);
         Search search = new Search(rawX, rawY, selectedBounds);
         search.visit(selected.root, selected.left, selected.top, selectedBounds, 0, List.of());
-        if (search.privateHit) return SystemAssistContent.Result.EMPTY;
-        if (search.best != null) return search.best.content;
+        if (search.privateHit) return empty(EmptyReason.NO_USABLE_SELECTION);
+        if (search.translatedHit) {
+            SystemAssistContent.Result link = windows.size() == 1
+                    ? search.directTranslatedLink(selected, selectedBounds) : null;
+            return link == null ? empty(EmptyReason.NO_USABLE_SELECTION) : new Extraction(link);
+        }
+        if (search.best != null) return new Extraction(search.best.content);
         if (search.container != null) {
             Accumulator contents = new Accumulator();
             Candidate container = search.container;
             search.collect(container.node, container.originX, container.originY, container.bounds, container.depth, contents);
-            return contents.result();
+            SystemAssistContent.Result aggregate = contents.result();
+            // Descendants alone cannot attribute a link to a touch on their container's padding.
+            return aggregate.links().isEmpty() ? new Extraction(aggregate)
+                    : empty(EmptyReason.PADDING_LINK_SUPPRESSED);
         }
-        return SystemAssistContent.Result.EMPTY;
+        return empty(EmptyReason.NO_USABLE_SELECTION);
+    }
+
+    private static Extraction empty(EmptyReason reason) {
+        return new Extraction(SystemAssistContent.Result.EMPTY, reason);
     }
 
     private record Bounds(long left, long top, long right, long bottom) {
@@ -85,6 +120,9 @@ public final class AssistContentExtractor {
             return new Bounds(Math.max(left, other.left), Math.max(top, other.top),
                     Math.min(right, other.right), Math.min(bottom, other.bottom));
         }
+        Bounds offset(Translation shift) {
+            return new Bounds(left + shift.x, top + shift.y, right + shift.x, bottom + shift.y);
+        }
     }
     private record Candidate(Node node, Bounds bounds, long originX, long originY,
                              int depth, SystemAssistContent.Result content) { }
@@ -93,30 +131,88 @@ public final class AssistContentExtractor {
         final float x, y;
         final Bounds window;
         int remaining = MAX_NODES;
-        boolean privateHit;
+        int childReads;
+        boolean privateHit, translatedHit;
         Candidate best, container;
         Search(float x, float y, Bounds window) { this.x = x; this.y = y; this.window = window; }
 
         boolean visit(Node node, long originX, long originY, Bounds clip, int depth, List<String> enclosingHrefs) {
             if (node == null || depth > MAX_DEPTH || remaining-- <= 0) return false;
-            Bounds bounds = bounds(node, originX, originY).clip(clip);
+            Bounds nominal = bounds(node, originX, originY);
+            // A shifted leaf can be under the finger even when its row appears to be empty padding.
+            if (depth > 0 && node.visible()) {
+                Translation shift = node.translation();
+                if (shift != null && !Translation.NONE.equals(shift) && nominal.offset(shift).clip(clip).contains(x, y)) {
+                    translatedHit = true;
+                    return true;
+                }
+            }
+            Bounds bounds = nominal.clip(clip);
             if (bounds.area() <= 0 || !bounds.contains(x, y) || !node.visible()) return false;
             if (privateNode(node)) { privateHit = true; return true; }
             int children = Math.max(0, Math.min(MAX_NODES, node.children()));
             boolean boundedContent = children == 0 || depth > 0 && bounds.area() <= window.area() / 2;
             List<String> hrefs = node.hrefs();
             if (depth > 0 && boundedContent && hrefs != null && !hrefs.isEmpty())
-                enclosingHrefs = new SystemAssistContent.Result("", hrefs).links();
+                enclosingHrefs = new SystemAssistContent.Result("", hrefs).structuredLinks();
             SystemAssistContent.Result content = content(node, enclosingHrefs, depth > 0 && bounds.area() <= window.area() / 2);
             Candidate candidate = new Candidate(node, bounds, originX, originY, depth, content);
             if (boundedContent && (!content.text().isEmpty() || !content.links().isEmpty()) && preferred(candidate, best)) best = candidate;
-            // A blank area of the full window must never aggregate unrelated screen text.
-            if (depth > 0 && children > 0 && bounds.area() <= window.area() / 2 && preferred(candidate, container))
-                container = candidate;
             long nextX = originX + node.left() - node.scrollX(), nextY = originY + node.top() - node.scrollY();
-            for (int i = children - 1; i >= 0 && remaining > 0; i--)
-                if (visit(node.child(i), nextX, nextY, bounds, depth + 1, enclosingHrefs)) break;
+            for (int i = children - 1; i >= 0 && remaining > 0; i--) {
+                childReads++;
+                if (visit(node.child(i), nextX, nextY, bounds, depth + 1, enclosingHrefs)) return true;
+            }
+            // Only a touch on the container itself may collect its children.
+            if (depth > 0 && children > 0 && bounds.area() <= window.area() / 2)
+                container = candidate;
             return true;
+        }
+
+        SystemAssistContent.Result directTranslatedLink(Window selected, Bounds clip) {
+            // Verify a visual hit within the remaining budget before reading the leaf's own content.
+            int budget = Math.min(remaining, MAX_NODES - childReads);
+            Node parent = selected.root;
+            long originX = selected.left, originY = selected.top;
+            if (!Translation.NONE.equals(parent.translation()) || privateNode(parent)) return null;
+            for (int depth = 0; depth < MAX_DEPTH; depth++) {
+                int children = parent.children();
+                if (children < 1 || children > budget) return null;
+                budget -= children;
+                originX += (long) parent.left() - parent.scrollX();
+                originY += (long) parent.top() - parent.scrollY();
+                Node hit = null;
+                Bounds hitBounds = null;
+                Translation hitShift = Translation.NONE;
+                for (int index = 0; index < children; index++) {
+                    Node child = parent.child(index);
+                    if (child == null) return null;
+                    if (!child.visible()) continue;
+                    Translation shift = child.translation();
+                    if (shift == null) return null;
+                    Bounds nominal = bounds(child, originX, originY);
+                    if (nominal.area() == 0) {
+                        if (child.width() == 0 || child.height() == 0) continue;
+                        return null;
+                    }
+                    Bounds visible = nominal.offset(shift).clip(clip);
+                    if (!visible.contains(x, y)) continue;
+                    if (hit != null) return null;
+                    hit = child;
+                    hitBounds = visible;
+                    hitShift = shift;
+                }
+                if (hit == null || protectedNode(hit, hit.assistBlocked())) return null;
+                if (!Translation.NONE.equals(hitShift)) {
+                    if (hit.children() != 0) return null;
+                    SystemAssistContent.Result link = content(hit, List.of(), hitBounds.area() <= window.area() / 2);
+                    return link.links().isEmpty() ? null : link;
+                }
+                if (hit.blocked()) return null;
+                parent = hit;
+                clip = hitBounds;
+            }
+            return null;
         }
 
         void collect(Node node, long originX, long originY, Bounds clip, int depth, Accumulator out) {
@@ -145,6 +241,9 @@ public final class AssistContentExtractor {
         return new Bounds(left, top, left + width, top + height);
     }
     private static boolean privateNode(Node node) {
+        return protectedNode(node, node.blocked());
+    }
+    private static boolean protectedNode(Node node, boolean blocked) {
         String name = node.className();
         int type = node.inputType(), variation = type & InputType.TYPE_MASK_VARIATION;
         boolean password = (type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT
@@ -152,7 +251,7 @@ public final class AssistContentExtractor {
                     || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
                 || (type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER
                     && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
-        return node.blocked() || node.editable() || password || name != null
+        return blocked || node.editable() || password || name != null
                 && (name.endsWith("EditText") || name.endsWith("AutoCompleteTextView"));
     }
     private static SystemAssistContent.Result content(Node node, List<String> enclosingHrefs, boolean allowDescription) {
@@ -192,7 +291,7 @@ public final class AssistContentExtractor {
                     text.add(new Piece(part, bounds)); length += part.length() + (text.size() > 1 ? 1 : 0);
                 }
             }
-            for (String link : value.links()) if (links.size() < SystemAssistContent.MAX_LINKS) links.add(link);
+            for (String link : value.structuredLinks()) if (links.size() < SystemAssistContent.MAX_LINKS) links.add(link);
         }
         boolean full() { return length >= SystemAssistContent.MAX_TEXT; }
         SystemAssistContent.Result result() {
@@ -210,9 +309,25 @@ public final class AssistContentExtractor {
         public int scrollX() { return view.getScrollX(); }
         public int scrollY() { return view.getScrollY(); }
         public boolean visible() { return view.getVisibility() == View.VISIBLE && view.getAlpha() > 0; }
+        public boolean assistBlocked() { return view.isAssistBlocked(); }
         public boolean blocked() {
             Matrix matrix = view.getTransformation();
             return view.isAssistBlocked() || matrix != null && !matrix.isIdentity();
+        }
+        public Translation translation() {
+            Matrix matrix = view.getTransformation();
+            if (matrix == null || matrix.isIdentity()) return Translation.NONE;
+            if (view.getChildCount() != 0) return null;
+            float[] values = new float[9];
+            matrix.getValues(values);
+            if (values[Matrix.MSCALE_X] != 1 || values[Matrix.MSCALE_Y] != 1
+                    || values[Matrix.MSKEW_X] != 0 || values[Matrix.MSKEW_Y] != 0
+                    || values[Matrix.MPERSP_0] != 0 || values[Matrix.MPERSP_1] != 0
+                    || values[Matrix.MPERSP_2] != 1) return null;
+            float x = values[Matrix.MTRANS_X], y = values[Matrix.MTRANS_Y];
+            if (!Float.isFinite(x) || !Float.isFinite(y) || Math.abs(x) > 16384 || Math.abs(y) > 16384
+                    || x != (int) x || y != (int) y) return null;
+            return new Translation((int) x, (int) y);
         }
         public int inputType() { return view.getInputType(); }
         public String className() { return view.getClassName(); }

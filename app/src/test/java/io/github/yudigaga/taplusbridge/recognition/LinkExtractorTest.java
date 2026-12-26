@@ -7,6 +7,76 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class LinkExtractorTest {
+    @Test public void pastedEd2kFileNamesCanContainSpacesAndEscapedDots() {
+        String first = "ed2k://|file|www.example.org@【中文%20示例】第1部.zip|12172173747|0123456789ABCDEF0123456789ABCDEF|/";
+        String second = "ed2k://|file|www.example.org@【中文%20示例】第2部.zip|13380544210|FEDCBA9876543210FEDCBA9876543210|/";
+        String pasted = (first + "\\\r\n" + second).replace("www.", "www\\.").replace("%20", " ");
+        for (String text : List.of(pasted, pasted.replace("\r\n", "\n"), pasted.replace("\\", ""),
+                "下载 " + pasted + " 结束", pasted + "\n" + first)) {
+            assertEquals(List.of(first, second), LinkExtractor.extract(text));
+            assertEquals(List.of(first, second), LinkExtractor.sharedText(text));
+        }
+        assertEquals(List.of(first), LinkExtractor.extract("<a href='" + first.replace("%20", " ") + "'>下载</a>"));
+        assertEquals(List.of(first), LinkExtractor.extract(first + "\\"));
+    }
+
+    @Test public void ed2kRepairIsConfinedToTheFileNameAndLineTerminator() {
+        String link = "ed2k://|file|two words.zip|123|0123456789abcdef0123456789abcdef|/";
+        for (String bad : List.of(link.replace("two words", "dir\\file"), link.replace("two words", "dir%5Cfile"),
+                link.replace("two words", "../file"), link.replace("123|", "1 23|"), link.replace("abc", "ab c"),
+                link.replace("abc", "ab\\.c"), link + "\\extra", link.substring(0, link.length()-1)))
+            assertTrue(bad, LinkExtractor.extract(bad).isEmpty());
+        String metadata = "|sources,192.0.2.1:4662|/";
+        assertEquals(List.of(link.replace(" ", "%20") + metadata), LinkExtractor.extract(link + metadata));
+    }
+
+    @Test public void completeSharedLinesRetainAddressPunctuationAndRejectAnOversizeSibling() {
+        String first = "https://a.example/x?sig=a%2fb!", second = "https://b.example/y?token=b;";
+        assertEquals(List.of(first, second), LinkExtractor.sharedText("  " + first + "\r\n" + second));
+        assertEquals(List.of(first, "https://b.example/y"), LinkExtractor.sharedText(first + "\nsee https://b.example/y!"));
+        assertThrows(IllegalArgumentException.class,
+                () -> LinkExtractor.sharedText(first + "\nhttps://b.example/" + "x".repeat(8192)));
+        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(
+                "<a href='" + first + "'>read</a>\nhttps://b.example/" + "x".repeat(8192)));
+    }
+
+    @Test public void punctuationBetweenSharedUrlsIsNotPartOfOneDestination() {
+        assertEquals(List.of("https://a.example/path", "https://b.example/path"),
+                LinkExtractor.sharedText("https://a.example/path，https://b.example/path"));
+        assertEquals(List.of("https://a.example/path_(v2)"),
+                LinkExtractor.sharedText("read https://a.example/path_(v2)" + ")".repeat(8192)));
+    }
+
+    @Test public void sharedTextReportsOverflowInsteadOfSubmittingAPartialSelection() {
+        StringBuilder lines = new StringBuilder(), anchors = new StringBuilder();
+        for (int i=0; i<64; i++) {
+            String url = "https://example.org/" + i;
+            lines.append(url).append("\r\n");
+            anchors.append("<a href='").append(url).append("'>read</a>");
+        }
+        assertEquals(64, LinkExtractor.sharedText(lines + "https://example.org/1").size());
+        assertEquals(64, LinkExtractor.sharedText(anchors.toString()).size());
+        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(lines + "https://example.org/64"));
+        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(anchors + "<a href='https://example.org/64'>read</a>"));
+        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText("x".repeat(131073)));
+        assertEquals(List.of(), LinkExtractor.sharedText(""));
+        assertEquals(List.of("https://example.org/path?sig=a%2fb!"), LinkExtractor.sharedText("https://example.org/path?sig=a%2fb!"));
+    }
+
+    @Test public void anchorUsesOnlyItsOwnHrefAndPreservesTerminalQueryPunctuation() {
+        String uri = "https://example.org/share?t=A%2fb&v=hello!";
+        for (String attributes : List.of(
+                " data-href='https://other.example.org/' href='" + uri + "'",
+                " HREF='" + uri + "' data-href='https://other.example.org/'",
+                " title=\"an href='https://other.example.org/'\" href='" + uri + "'")) {
+            assertEquals(List.of(uri), LinkExtractor.extract("<a" + attributes + ">read</a>"));
+        }
+        assertTrue(LinkExtractor.extract("<a data-href='https://other.example.org/'>title</a>").isEmpty());
+        assertEquals(List.of("https://example.org/p;a;"), LinkExtractor.extract(
+                "<appmsg><url>https://example.org/p;a;</url></appmsg>"));
+        assertEquals(List.of("https://example.org/p"), LinkExtractor.extract("read https://example.org/p!"));
+    }
+
     @Test public void protocolMarkupDecodesAttributeEntitiesAfterParsingAndKeepsCdataLiteral() {
         String base = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
         assertEquals(List.of(base + "&dn=John's"), LinkExtractor.extract("<a href='" + base + "&dn=John&apos;s'>下载</a>"));
@@ -104,6 +174,13 @@ public class LinkExtractorTest {
         assertEquals(Arrays.asList("https://example.com/a_(b)", "https://example.org/path", "https://example.net/page"),
                 LinkExtractor.extract("（https://example.com/a_(b)）。点击：https://example.org/path，另见 [https://example.net/page]。"));
         assertEquals(Collections.singletonList("https://example.com/a_(b)"), LinkExtractor.extract("https://example.com/a_(b))."));
+    }
+
+    @Test public void visibleWebLinksEndAtUnicodeSeparatorsWithoutChangingTheAddress() {
+        String link = "https://example.com/说明?q=A%2fb%2B&count=1";
+        for (String separator : List.of("\u00a0", "\u3000", "\u2028")) {
+            assertEquals(List.of(link), LinkExtractor.extract("正文：" + link + separator + "下一条"));
+        }
     }
 
     @Test public void wwwIsNormalizedAndResultsAreOrderedDistinctAndImmutable() {

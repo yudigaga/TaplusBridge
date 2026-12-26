@@ -57,6 +57,17 @@ public final class BatchRuleRoutingAndroidTest extends BridgeRobolectricFixture 
         assertNull(plan.target().getSelector()); assertNull(plan.target().getClipData());
         assertEquals(Intent.FLAG_ACTIVITY_NEW_TASK, plan.target().getFlags());
     }
+    @Test public void pastedEd2kNamesKeepTheirOriginalSizesAndHashesWhenHandedOff() {
+        String one = "ed2k://|file|www.example.org@【示例%20一】.zip|12172173747|0123456789ABCDEF0123456789ABCDEF|/";
+        String two = "ed2k://|file|www.example.org@【示例%20二】.zip|13380544210|FEDCBA9876543210FEDCBA9876543210|/";
+        String pasted = (one + "\\\n" + two).replace("%20", " ").replace("www.", "www\\.");
+        var links = io.github.yudigaga.taplusbridge.recognition.LinkExtractor.extract(pasted);
+        LaunchPlanner.Plan plan = LaunchPlanner.plan(context, request(links));
+        assertNotNull(plan);
+        assertEquals(TARGET, plan.targetPackage());
+        assertEquals(one + "\n" + two, plan.target().getDataString());
+    }
+
     @Test public void singleBatchItemUsesNormalRuleHandoffAndCanonicalizesOnlyTheScheme() {
         String upper = "MAGNET" + MAGNET.substring(6);
         LaunchPlanner.Plan plan = LaunchPlanner.plan(context, request(List.of(upper)));

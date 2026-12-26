@@ -20,6 +20,8 @@ public final class ScopeCapturePayload {
     public static final int MAX_BYTES = 8 * 1024 * 1024, MAX_EDGE = 2000, MAX_PIXELS = 3_000_000;
     public static final int MAX_URL_LENGTH = 16 * 1024;
     public static final int MAX_CONTENT_LENGTH = 128 * 1024;
+    public static final int MAX_STRUCTURED_URLS = 8;
+    public static final String STRUCTURED_URLS_KEY = "taplus_scope_structured_urls";
     public static final long MAX_AGE_MILLIS = 10_000;
     public static final String LINK_URL_KEY = "taplus_scope_link_url";
     private static final Pattern ACTIVITY = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+");
@@ -39,7 +41,12 @@ public final class ScopeCapturePayload {
         boolean text = "text".equals(kind);
         boolean content = "content".equals(kind);
         boolean resume = "resume".equals(kind);
-        if ((content && !validContent(response.get("text")))
+        boolean structured = response.containsKey(STRUCTURED_URLS_KEY);
+        if (structured) {
+            if (!content && !"image".equals(kind)) throw invalid();
+            structuredUrls(response);
+        }
+        if ((content && !structured && !validContent(response.get("text")))
                 || (response.containsKey("text") && (!validContent(response.get("text")) || resume))) throw invalid();
         if (resume ? response.containsKey("url") || response.containsKey("fd")
                 : response.containsKey("url") && !validTextUrl(string(response, "url"))) throw invalid();
@@ -60,10 +67,27 @@ public final class ScopeCapturePayload {
                 || right <= left || bottom <= top || right > width || bottom > height
                 || !Float.isFinite(x) || !Float.isFinite(y) || x < left || x >= right || y < top || y >= bottom
                 || captured < 0 || now < captured || now - captured > MAX_AGE_MILLIS
+                || (structured && began == null)
                 || (began != null && (!(began instanceof Long started) || started < 0 || started > captured
                     || captured - started > MAX_AGE_MILLIS))) throw invalid();
         return new Metadata(source, activity, uid, user, display, x, y, left, top, right, bottom,
                 captured, width, height, bytes, kind);
+    }
+
+    public static String[] structuredUrls(Bundle response) {
+        return response.containsKey(STRUCTURED_URLS_KEY)
+                ? checkedStructuredUrls(response.get(STRUCTURED_URLS_KEY)) : new String[0];
+    }
+
+    public static String[] checkedStructuredUrls(Object value) {
+        if (!(value instanceof String[] urls) || urls.length == 0 || urls.length > MAX_STRUCTURED_URLS)
+            throw invalid();
+        String[] copy = urls.clone();
+        var seen = new java.util.HashSet<String>(copy.length);
+        for (String url : copy) {
+            if (!validTextUrl(url) || !seen.add(url)) throw invalid();
+        }
+        return copy;
     }
 
     public static boolean validContent(Object value) {

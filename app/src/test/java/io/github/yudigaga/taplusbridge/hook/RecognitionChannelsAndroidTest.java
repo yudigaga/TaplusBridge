@@ -26,6 +26,20 @@ import org.robolectric.shadows.ShadowContentResolver;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=34,manifest=Config.NONE)
 public final class RecognitionChannelsAndroidTest {
+    @Test public void explicitSpanAndUriAddressesReachBothConsumersWithoutSentenceTrimming() throws Exception {
+        String span = "https://reader.example/a?x=%2f!";
+        String data = "https://reader.example/b;#ref;";
+        var title = new android.text.SpannableString("查看原文");
+        title.setSpan(new android.text.style.URLSpan(span), 0, title.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Catcher result = new Catcher();
+        result.jobs.put("text_pick", Map.of("pick_mode", Map.of("viewContent", title)));
+        result.properties.put("link", Uri.parse(data));
+        var enhancer = new HostRecognitionEnhancer(HostRecognitionEnhancerTest.FakeModel.class);
+        enhancer.capture(result);
+        assertEquals(List.of(span, data), enhancer.capturedLinks());
+        assertEquals(List.of(span, data), HostRecognitionEnhancer.catcherLinks(result));
+    }
+
     @Test public void sourceDiagnosticsCountRealLinksWithoutLoggingTheirContents() throws Exception {
         var enhancer=new HostRecognitionEnhancer(HostRecognitionEnhancerTest.FakeModel.class);
         var events=new ArrayList<String>();enhancer.setReporter(events::add);
@@ -115,6 +129,35 @@ public final class RecognitionChannelsAndroidTest {
         assertEquals("允许正文 https://assist.example/allowed",RecognitionPolicy.recognizedText(result,false,"https://native.example/hidden",choices));
         assertEquals("OCR https://ocr.example/allowed",RecognitionPolicy.recognizedText(result,true,
                 "OCR https://ocr.example/allowed",choices.with(Channel.OCR,true)));
+    }
+
+    @Test public void assistOnlyLinkKeepsPresentationTextForTheExactResult() throws Exception {
+        var assistOnly = RecognitionChannels.disabled().with(Channel.ASSIST, true);
+        Catcher selected = new Catcher();
+        Catcher neighbor = new Catcher();
+        String url = "https://example.com/article?q=A%2fb";
+        for (Catcher result : List.of(selected, neighbor)) {
+            Bundle body = new Bundle();
+            body.putBoolean("taplus_scope_capture", true);
+            body.putString("viewContent", "链接");
+            result.jobs.put("text_pick", Map.of("pick_mode", body));
+        }
+        assertTrue(ScopeStructuredEvidence.deliver(selected, new String[]{url}, () -> {
+            assertFalse(RecognitionPolicy.filterText(neighbor, assistOnly));
+            assertNull(HostScopeCaptureHooks.nativeText(neighbor));
+            assertFalse(RecognitionPolicy.filterText(selected, RecognitionChannels.disabled()));
+            assertNull(HostScopeCaptureHooks.nativeText(selected));
+            for (Channel recognizer : List.of(Channel.SEGMENT, Channel.SERVER)) {
+                assertFalse(RecognitionPolicy.filterText(selected, assistOnly.with(recognizer, true)));
+                assertNull(HostScopeCaptureHooks.nativeText(selected));
+            }
+            assertTrue(RecognitionPolicy.filterText(selected, assistOnly));
+            assertEquals("链接", HostScopeCaptureHooks.nativeText(selected));
+            assertNull(RecognitionPolicy.nativeText(selected, assistOnly));
+            assertEquals(List.of(url), ScopeStructuredEvidence.take(selected));
+        }));
+        assertFalse(RecognitionPolicy.filterText(selected, assistOnly));
+        assertNull(HostScopeCaptureHooks.nativeText(selected));
     }
 
     @Test public void filteredDragForwardingKeepsAcceptedLinksWithoutCountingThemAsANewSource() throws Exception {

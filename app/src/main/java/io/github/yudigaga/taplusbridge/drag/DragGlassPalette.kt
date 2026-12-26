@@ -1,6 +1,5 @@
 package io.github.yudigaga.taplusbridge.drag
 
-import android.content.Context
 import android.content.res.Configuration
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -21,8 +20,8 @@ internal data class DragGlassPalette(
     val shadow: Int,
 ) {
     companion object {
-        @JvmStatic fun from(context: Context): DragGlassPalette {
-            val dark = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        @JvmStatic fun from(configuration: Configuration): DragGlassPalette {
+            val dark = configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
             val colors = if (dark) darkColorScheme() else lightColorScheme()
             return DragGlassPalette(
                 colors.surface.copy(alpha = .94f).toArgb(),

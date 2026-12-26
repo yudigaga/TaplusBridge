@@ -6,6 +6,7 @@ import android.os.Binder;
 import android.os.Process;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
+import io.github.yudigaga.taplusbridge.selection.SelectionCleanup;
 import io.github.yudigaga.taplusbridge.translation.TranslationSettings;
 import io.github.yudigaga.taplusbridge.translation.TranslationStore;
 import java.util.Arrays;
@@ -32,6 +33,7 @@ public final class SourceSelectionTargets {
                     Bundle browser = ActionTargets.presentation(context, "browser");
                     result.putBoolean("browser_configured", browser.getBoolean("configured"));
                     copyPresentation(result, browser, "browser");
+                    if (browser.getBoolean("available")) SelectionCleanup.writeTo(result, config.queryCleanup());
                     TranslationSettings translation = new TranslationStore(context).load();
                     result.putBoolean("translation_configured", translation.mode == TranslationSettings.Mode.APP);
                     if (translation.mode == TranslationSettings.Mode.APP) {

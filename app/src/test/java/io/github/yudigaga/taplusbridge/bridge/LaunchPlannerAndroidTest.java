@@ -28,6 +28,37 @@ public final class LaunchPlannerAndroidTest extends BridgeRobolectricFixture {
         assertEquals(32, new RuleRepository(context).onlineRules().size());
     }
     @Test
+    public void automaticQueryCleanupPreservesOriginalIntentAndSurvivesReplanning() {
+        install(BILI, true, true);
+        String url = "https://b23.tv/p%2F?utm_source=feed&x=a+b&extra=1&spm_id_from=2#part";
+        Bundle request = web(url);
+        assertEquals("https://b23.tv/p%2F?x=a+b&extra=1#part", LaunchPlanner.plan(context, request).target().getDataString());
+        String before = io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot.from(context);
+        config.setQueryCleanup(io.github.yudigaga.taplusbridge.config.QueryCleanup.fromEditor(true, "b23.tv extra"));
+        assertNotEquals(before, io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot.from(context));
+        LaunchPlanner.Plan cleaned = LaunchPlanner.plan(context, request);
+        assertEquals("https://b23.tv/p%2F?x=a+b#part", cleaned.target().getDataString());
+        assertEquals(url, cleaned.original().getDataString());
+        assertEquals(url, request.getString("url"));
+        request.putBoolean(LaunchPlanner.KEEP_ORIGINAL, true);
+        assertEquals(url, LaunchPlanner.plan(context, new Bundle(request)).target().getDataString());
+        String ticket = BridgeProvider.issueDrag(context, request);
+        assertNotNull(ticket);
+        assertEquals(url, LaunchPlanner.plan(context, BridgeProvider.consume(context, ticket)).target().getDataString());
+        request.putBoolean("ephemeral", true);
+        String transientTicket = BridgeProvider.issueDrag(context, request);
+        assertNotNull(transientTicket);
+        assertEquals(url, LaunchPlanner.plan(context, BridgeProvider.consume(context, transientTicket)).target().getDataString());
+    }
+
+    @Test public void protectedQueryDoesNotEnterCloudHandoffWithDefaultCleanup() {
+        String url = "https://115.com/s/demo?utm_source=feed&sig=keep";
+        install("com.ylmf.androidclient", true, true);
+        new RuleRepository(context).saveManualRule(-1, "*", "115.com", "com.ylmf.androidclient", "none", "");
+        assertEquals(url, LaunchPlanner.plan(context, web(url)).target().getDataString());
+    }
+
+    @Test
     public void recognizedWebLinkRoutesToInstalledOfficialApp() {
         install(BILI, true, true);
         Bundle request = web("https://www.bilibili.com/video/BV1xx411c7mD?from=share");

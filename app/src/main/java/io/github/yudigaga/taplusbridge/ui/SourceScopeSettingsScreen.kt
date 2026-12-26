@@ -37,6 +37,7 @@ import top.yukonga.miuix.kmp.preference.RadioButtonPreference
     var whitelist by rememberSaveable { mutableStateOf(ArrayList(initial.whitelist.sorted())) }
     var query by rememberSaveable { mutableStateOf("") }
     var showPicker by rememberSaveable { mutableStateOf(false) }
+    var showPolicies by rememberSaveable { mutableStateOf(false) }
     var saveError by rememberSaveable { mutableStateOf("") }
     val mode = SourceScopePolicy.Mode.valueOf(modeName)
     val selected = if (mode == SourceScopePolicy.Mode.BLACKLIST) blacklist else whitelist
@@ -130,6 +131,8 @@ import top.yukonga.miuix.kmp.preference.RadioButtonPreference
                 SettingsCard {
                     ArrowPreference(title = "添加应用", summary = "从已安装应用中选择，添加后点击页面顶部保存名单",
                         onClick = { query = ""; showPicker = true }, modifier = Modifier.testTag("source_scope.add"))
+                    ArrowPreference(title = "分应用策略", summary = "单独设置 OCR、补点和手势计时，默认继承全局",
+                        onClick = { showPolicies = true }, modifier = Modifier.testTag("source_scope.policies"))
                 }
             }
             if (missing.isNotEmpty()) item { SectionLabel("已选应用 · 当前未安装或不可见") }
@@ -159,6 +162,7 @@ import top.yukonga.miuix.kmp.preference.RadioButtonPreference
                 Modifier.padding(horizontal = 8.dp).testTag("source_scope.fallback_hint")) }
         }
     }
+    if (showPolicies) AppPolicyDialog(controller, apps, onDismiss = { showPolicies = false })
     if (showPicker) {
         OverlayDialog(show = true, title = "添加应用", summary = "选择后暂存于名单，返回页面点击保存名单后生效。",
             onDismissRequest = { showPicker = false }) {

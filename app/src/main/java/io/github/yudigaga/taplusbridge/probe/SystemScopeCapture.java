@@ -21,6 +21,8 @@ import android.view.MotionEvent;
 import android.view.ViewConfiguration;
 import io.github.libxposed.api.XposedModule;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
+import io.github.yudigaga.taplusbridge.hook.ScopeCapturePayload;
+import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
 import io.github.yudigaga.taplusbridge.drag.DragGestureGate;
 import io.github.yudigaga.taplusbridge.drag.LongPressFeedback;
 import io.github.yudigaga.taplusbridge.drag.LongPressStageSchedule;
@@ -166,7 +168,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
         if (owner != null && owner.source.equals(source) && owner.uid == uid && owner.user == user) return false;
         ScopeCaptureWindow.Snapshot target = origin;
         ScopeLinkProbe link = linkProbe;
-        if (target == null || configuration == null || !configuration.scopeLinkProbe || link == null
+        if (target == null || configuration == null || !configuration.linkProbeFor(target.source) || link == null
                 || !target.source.equals(source) || target.uid != uid || target.user != user) return true;
         if (!link.tryYieldToHost(target)) return false;
         // Native callbacks may have different pick times; reserve this physical gesture across UP/cancel.
@@ -497,12 +499,13 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                 try(RuntimeServer.PolicyOperation operation=server.beginSourceCaptureOperation()){
                     configuration=operation.configuration();
                     if (configuration == null || !configuration.enabled || (!configuration.recognition
-                            && !configuration.scopeCapture && !configuration.scopeLinkProbe)
+                            && !configuration.scopeCapture && !configuration.anyLinkProbe())
                             || !configuration.sourceScope.managed
                             || Settings.System.getInt(system.getContentResolver(), "content_catcher_network_enabled_content_extension", 0) != 1) return;
                     origin = windows.inspect(atms.get(), display, x, y);
                     lastOrigin = origin;
-                    if (!configuration.sourceScope.allows(origin.source)
+                    if ((!configuration.recognition && !configuration.scopeCapture && !configuration.linkProbeFor(origin.source))
+                            || !configuration.sourceScope.allows(origin.source)
                             || HostPolicy.HOST_PACKAGE.equals(origin.source) || HostPolicy.MODULE_PACKAGE.equals(origin.source)) {
                         cancel(); return;
                     }
@@ -518,7 +521,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                 slop = ViewConfiguration.get(system).getScaledTouchSlop();
                 recognitionAt = timeout >= 100 && timeout <= 5_000
                         ? LongPressStageSchedule.fromDown(downElapsed, timeout,
-                                configuration.drag.recognitionDelayMillis, configuration.drag.dragDelayMillis).recognitionAt()
+                                configuration.recognitionDelayFor(origin.source), configuration.dragDelayFor(origin.source)).recognitionAt()
                         : Long.MAX_VALUE;
                 gestureActive = true;
                 recognitionFeedbackSent = false;
@@ -534,7 +537,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                 if (mode == 1 && content != null && configuration.recognition && recordingAllowed(risk))
                     content.arm(origin, configuration, down, downElapsed, recognitionAt, device, ()->recordingCurrent(risk));
                 ScopeLinkProbe link = linkProbe;
-                if (configuration.scopeLinkProbe && link != null && recordingAllowed(risk))
+                if (configuration.linkProbeFor(origin.source) && link != null && recordingAllowed(risk))
                     link.arm(origin, configuration, down, downElapsed, timeout, mode);
             }
             if (origin == null) return;
@@ -582,12 +585,12 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
             worker.postDelayed(() -> capture(expected, picked, config, began, readyAt, releasedAt, risk), 50); return;
         }
         SystemAssistContent.Result provided = content == null ? SystemAssistContent.Result.EMPTY : content.read(picked, latest, began, sourceDown);
-        if (nativeSince(picked.source, began) && !latest.scopeLinkProbe && provided.deliveryText().isBlank()) return;
+        if (nativeSince(picked.source, began) && !latest.linkProbeFor(picked.source) && provided.deliveryText().isBlank()) return;
         if (!provided.links().isEmpty()) {
             if (link != null) link.cancelOwner(picked);
             deliverCapture(expected, picked, config, began, null, risk); return;
         }
-        if (latest.scopeLinkProbe && link != null) {
+        if (latest.linkProbeFor(picked.source) && link != null) {
             prepareLinkWindow(picked, latest, risk, () -> {
                 if(!recordingAllowed(risk))return;
                 link.confirm(picked, latest, readyAt, releasedAt,
@@ -640,7 +643,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
     @Override public Bundle linkWindow(Bundle request, RuntimeSnapshot config, boolean ready) {
         LinkWindow pending=linkWindow;
         if(pending==null || request==null || request.size()!=1 || !pending.nonce.equals(request.getString("nonce"))
-                || !pending.config.identity.equals(config.identity) || pending.input!=inputGeneration.get()
+                || !pending.config.identity.equals(config.identity) || !config.linkProbeFor(pending.target.source) || pending.input!=inputGeneration.get()
                 || SystemClock.elapsedRealtime()>=pending.until || !physical.released())return Bundle.EMPTY;
         if(!recordingAllowed(pending.risk) || linkWindow!=pending || pending.input!=inputGeneration.get())return Bundle.EMPTY;
         Bundle result=new Bundle();result.putBoolean("accepted",true);
@@ -664,7 +667,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
         if(!recordingAllowed(risk))return;
         RuntimeServer server = runtime.get();
         RuntimeSnapshot latest = server == null ? null : server.sourceCaptureConfiguration();
-        boolean enabled = config != null && (config.recognition || config.scopeCapture || config.scopeLinkProbe)
+        boolean enabled = config != null && (config.recognition || config.scopeCapture || config.linkProbeFor(risk.target.source))
                 && latest != null && latest.identity.equals(config.identity);
         boolean held = expected == generation && gestureActive && gesture.isActive()
                 && physical.soleStream(0, device, down);
@@ -697,8 +700,13 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
             }
             Context system = context.get();
             SystemAssistContent content = assistContent;
-            String text = content == null ? "" : content.read(picked, latest, began, sourceDown).deliveryText();
-            if (nativeSince(picked.source, began) && !config.scopeLinkProbe && text.isBlank()) return;
+            SystemAssistContent.Result provided = content == null ? SystemAssistContent.Result.EMPTY
+                    : content.read(picked, latest, began, sourceDown);
+            String[] structuredUrls = provided.structuredLinks().isEmpty() ? null
+                    : provided.structuredLinks().toArray(String[]::new);
+            String text = structuredUrls == null ? provided.deliveryText() : provided.text();
+            if (nativeSince(picked.source, began) && !config.linkProbeFor(picked.source)
+                    && text.isBlank() && structuredUrls == null) return;
             var host = system.getPackageManager().getPackageInfo(HostPolicy.HOST_PACKAGE, PackageManager.MATCH_DISABLED_COMPONENTS);
             if (!HostPolicy.supportedVersion(host.versionName, host.getLongVersionCode())
                     || host.applicationInfo == null || !host.applicationInfo.enabled) return;
@@ -708,15 +716,17 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                     committed(risk);
                     image = windows.captureBehindHost(atms.get(), picked, host.applicationInfo.uid);
                     if (image == null || image.isRecycled()) throw new IllegalStateException("scope_image_missing");
-                    encodeImage(image, expected, picked, config, began, input, host.applicationInfo.uid, text, url, risk);
+                    encodeImage(image, expected, picked, config, began, input, host.applicationInfo.uid,
+                            text, url, structuredUrls, risk);
                     image = null;
                     return;
                 } catch (ReflectiveOperationException | RuntimeException unavailable) {
-                    if (!latest.scopeLinkProbe) throw unavailable;
+                    if (!latest.linkProbeFor(picked.source) && !canDeliverLinkWithoutImage(unavailable, text, structuredUrls))
+                        throw unavailable;
                     event("failed", reasonOf(unavailable));
                 }
             }
-            submitCapture(expected, picked, config, began, input, host.applicationInfo.uid, text, url, null, risk);
+            submitCapture(expected, picked, config, began, input, host.applicationInfo.uid, text, url, structuredUrls, null, risk);
         } catch (ReflectiveOperationException | PackageManager.NameNotFoundException | RuntimeException failure) {
             clearStore(); event("failed", reasonOf(failure));
         } finally { if (image != null && !image.isRecycled()) image.recycle(); }
@@ -733,8 +743,18 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                 && !nativeUrlSince(picked.source, began) ? latest : null;
     }
 
+    private static boolean canDeliverLinkWithoutImage(Exception error, String text, String[] structuredUrls) {
+        if (!(error instanceof IllegalStateException) || error.getMessage() == null) return false;
+        return switch (error.getMessage()) {
+            case "capture_unavailable", "scope_image_missing", "scope_image_encode", "scope_image_large" ->
+                    structuredUrls != null || LinkExtractor.extract(text).stream().anyMatch(ScopeCapturePayload::validTextUrl);
+            default -> false;
+        };
+    }
+
     private void encodeImage(Bitmap image, long expected, ScopeCaptureWindow.Snapshot picked, RuntimeSnapshot config,
-                             long began, long input, int hostUid, String text, String url, RecordingRisk risk) {
+                             long began, long input, int hostUid, String text, String url, String[] structuredUrls,
+                             RecordingRisk risk) {
         encodingImage = true;
         try {
             imageEncoder.execute(() -> {
@@ -755,9 +775,9 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                         if (captureConfiguration(expected, picked, config, began, input, risk) == null) return;
                         if (error != null) {
                             event("failed", reasonOf(error));
-                            if (!config.scopeLinkProbe) return;
+                            if (!config.linkProbeFor(picked.source) && !canDeliverLinkWithoutImage(error, text, structuredUrls)) return;
                         }
-                        submitCapture(expected, picked, config, began, input, hostUid, text, url, encoded, risk);
+                        submitCapture(expected, picked, config, began, input, hostUid, text, url, structuredUrls, encoded, risk);
                     } finally {
                         Runnable pending = pendingEncoding; pendingEncoding = null;
                         if (pending != null) pending.run();
@@ -768,22 +788,26 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
     }
 
     private void submitCapture(long expected, ScopeCaptureWindow.Snapshot picked, RuntimeSnapshot config,
-                               long began, long input, int hostUid, String text, String url, byte[] png, RecordingRisk risk) {
+                               long began, long input, int hostUid, String text, String url, String[] structuredUrls,
+                               byte[] png, RecordingRisk risk) {
         try {
             RuntimeSnapshot latest = captureConfiguration(expected, picked, config, began, input, risk);
-            if (latest == null || (nativeSince(picked.source, began) && !latest.scopeLinkProbe && text.isBlank())) return;
+            if (latest == null || (nativeSince(picked.source, began) && !latest.linkProbeFor(picked.source)
+                    && text.isBlank() && structuredUrls == null)) return;
             Context system = context.get();
             var host = system.getPackageManager().getPackageInfo(HostPolicy.HOST_PACKAGE, PackageManager.MATCH_DISABLED_COMPONENTS);
             if (!HostPolicy.supportedVersion(host.versionName, host.getLongVersionCode()) || host.applicationInfo == null
                     || !host.applicationInfo.enabled || host.applicationInfo.uid != hostUid) return;
-            if (png != null) windows.validateBehindHost(atms.get(), picked, hostUid);
+            // The recognition panel can take focus between Assist delivery and submission.
+            boolean sourceContent = !text.isBlank() || structuredUrls != null;
+            if (png != null || sourceContent && url == null) windows.validateBehindHost(atms.get(), picked, hostUid);
             else {
                 try { windows.validate(atms.get(), picked); }
                 catch (IllegalStateException blocked) {
-                    if (!"capture_focus".equals(blocked.getMessage()) || (url == null && !latest.scopeLinkProbe)) throw blocked;
+                    if (!"capture_focus".equals(blocked.getMessage()) || (url == null && !latest.linkProbeFor(picked.source))) throw blocked;
                 }
             }
-            if (png == null && url == null && text.isBlank() && !latest.scopeLinkProbe) return;
+            if (png == null && url == null && !sourceContent && !latest.linkProbeFor(picked.source)) return;
             if (captureConfiguration(expected, picked, config, began, input, risk) == null) return;
             Point size = new Point(); Display display = system.getSystemService(DisplayManager.class).getDisplay(0);
             if (display == null) return; display.getRealSize(size);
@@ -797,8 +821,8 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
             data.putLong("gesture_elapsed", began);
             if (!text.isBlank()) data.putString("text", text);
             pendingBegan = began;
-            String nonce = png != null ? store.issueImage(host.applicationInfo.uid, latest, data, png, url)
-                    : !text.isBlank() ? store.issueContent(host.applicationInfo.uid, latest, data, text, url)
+            String nonce = png != null ? store.issueImage(host.applicationInfo.uid, latest, data, png, url, structuredUrls)
+                    : sourceContent ? store.issueContent(host.applicationInfo.uid, latest, data, text, url, structuredUrls)
                     : url != null ? store.issueText(host.applicationInfo.uid, latest, data, url)
                     : store.issueResume(host.applicationInfo.uid, latest, data);
             pendingCapture=new PendingCapture(picked,risk,input,nonce);

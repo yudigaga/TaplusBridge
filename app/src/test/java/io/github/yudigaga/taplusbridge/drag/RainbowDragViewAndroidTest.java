@@ -18,6 +18,56 @@ import static org.junit.Assert.*;
 @Config(sdk = 34, manifest = Config.NONE)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public final class RainbowDragViewAndroidTest {
+    private static Object field(RainbowDragView view, String name) throws Exception {
+        var field = RainbowDragView.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(view);
+    }
+
+    @Test public void movingReusesTextAndGradientsUntilTheirInputsChange() throws Exception {
+        var context = RuntimeEnvironment.getApplication();
+        RainbowDragView view = new RainbowDragView(context, 432, 960, 1, 216, 480,
+                Map.of("up", "portal", "down", "share", "left", "rules", "right", "browser"), "标题", null);
+        view.layout(0, 0, 432, 960);
+        Bitmap bitmap = Bitmap.createBitmap(432, 960, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            view.draw(canvas);
+            String[] initial = (String[]) field(view, "previewLines");
+            Object gradient = field(view, "previewGlass");
+            Map<?, ?> labels = (Map<?, ?>) field(view, "labels");
+            Object label = labels.get("portal");
+            assertNotNull(label);
+            assertEquals("标题", initial[0]);
+            for (int i = 0; i < 10; i++) {
+                view.update(216 + i, 480 + i, false);
+                view.updateCaption("标题");
+                view.draw(canvas);
+                assertSame(gradient, field(view, "previewGlass"));
+                assertSame(label, labels.get("portal"));
+                assertSame(initial, field(view, "previewLines"));
+            }
+            view.updateCaption("新内容");
+            view.draw(canvas);
+            String[] changed = (String[]) field(view, "previewLines");
+            assertEquals("新内容", changed[0]);
+            assertSame(label, labels.get("portal"));
+            view.layout(0, 0, 300, 960);
+            view.draw(canvas);
+            assertNotSame(changed, field(view, "previewLines"));
+            assertNotSame(label, labels.get("portal"));
+            var config = new android.content.res.Configuration(context.getResources().getConfiguration());
+            config.fontScale = 1.7f;
+            config.uiMode ^= android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            Object resized = labels.get("portal");
+            view.dispatchConfigurationChanged(config);
+            view.draw(canvas);
+            assertNotSame(resized, labels.get("portal"));
+            assertNotSame(gradient, field(view, "previewGlass"));
+            assertEquals(1.7f, (float) field(view, "fontScale"), .001f);
+        } finally { bitmap.recycle(); view.dispose(); }
+    }
+
     @Test public void dragSurfacesFollowTheSystemLightAndDarkTheme() throws Exception {
         var light = new android.content.res.Configuration(RuntimeEnvironment.getApplication().getResources().getConfiguration());
         light.uiMode = (light.uiMode & ~android.content.res.Configuration.UI_MODE_NIGHT_MASK)

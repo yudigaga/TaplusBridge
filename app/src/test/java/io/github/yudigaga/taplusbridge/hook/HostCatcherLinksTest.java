@@ -36,6 +36,21 @@ public final class HostCatcherLinksTest {
         public Object getResults() { return results; }
     }
 
+    @Test public void nativeTextKeepsBothPastedEd2kFilesInSourceOrder() throws Exception {
+        String one = "ed2k://|file|www\\.example.org@【示例 一】.zip|12172173747|0123456789abcdef0123456789abcdef|/";
+        String two = one.replace("一", "二").replace("12172173747", "13380544210");
+        assertSharedLinks(new Catcher(one + "\\\n" + two, null, null, null),
+                List.of(one.replace("\\.", ".").replace(" ", "%20"), two.replace("\\.", ".").replace(" ", "%20")));
+    }
+
+    @Test public void metadataAndProbeAddressesRetainTerminalParameterPunctuation() throws Exception {
+        String anchor = "https://reader.example/a?token=abc!";
+        String card = "https://reader.example/b#part;";
+        assertSharedLinks(new Catcher("<a href='" + anchor + "'>标题</a>",
+                "<msg><appmsg><url>" + card + "</url></appmsg></msg>", null, null), List.of(anchor, card));
+        assertSharedLinks(new Catcher(null, null, Map.of("taplus_scope_link_url", card), null), List.of(card));
+    }
+
     @Test public void propertyOnlyLandingUrlMatchesRecognitionCapture() throws Exception {
         Object catcher = new Catcher(null, null,
                 Map.of("message", Map.of("landing", "https://example.com/property")), null);
