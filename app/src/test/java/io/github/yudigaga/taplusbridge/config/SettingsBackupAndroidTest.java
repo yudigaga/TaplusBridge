@@ -55,6 +55,21 @@ public final class SettingsBackupAndroidTest {
         return backup.exportJson();
     }
 
+    @Test public void existingBackupsMigrateAndNewDirectionsAndExceptionsRoundTrip() throws Exception {
+        var legacy = new JSONObject(backup.exportJson());
+        legacy.put("cleanup", new JSONObject().put("enabled", true).put("schema", 1).put("rules", "reader.example affiliate"));
+        backup.restore(backup.preview(legacy.toString()));
+        assertEquals("reader.example affiliate", config.queryCleanup().editorText());
+        config.setQueryCleanup(QueryCleanup.fromEditor(true,"reader.example affiliate","secure.example"));
+        config.setAppPolicies(AppPolicies.empty().with("com.example.reader",
+                new AppPolicies.Overrides(null,null,null,null,java.util.Map.of("up","copy_clean"))));
+        String extended = backup.exportJson();
+        backup.restore(backup.preview(legacy.toString()));
+        backup.restore(backup.preview(extended));
+        assertEquals("copy_clean", config.getDragSettings("com.example.reader").up);
+        assertEquals("secure.example", config.queryCleanup().exceptionsText());
+    }
+
     @Test public void cleanupBackupRestoresAutomaticOnlyAndExplicitlyDisabledCustomRules() throws Exception {
         String automatic = backup.exportJson();
         assertEquals("", new JSONObject(automatic).getJSONObject("cleanup").getString("rules"));

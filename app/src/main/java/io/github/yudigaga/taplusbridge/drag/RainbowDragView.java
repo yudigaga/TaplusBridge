@@ -263,7 +263,7 @@ public final class RainbowDragView extends View {
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.8f); paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
         switch (action) {
-            case "share" -> {
+            case "share", "share_clean" -> {
                 canvas.drawLine(6,12,18,5,paint); canvas.drawLine(6,12,18,19,paint);
                 canvas.drawCircle(5,12,2.5f,paint); canvas.drawCircle(19,4,2.5f,paint); canvas.drawCircle(19,20,2.5f,paint);
             }
@@ -271,7 +271,7 @@ public final class RainbowDragView extends View {
                 canvas.drawCircle(12,12,10,paint); canvas.drawOval(7,2,17,22,paint);
                 canvas.drawLine(2,12,22,12,paint); canvas.drawLine(4,6,20,6,paint); canvas.drawLine(4,18,20,18,paint);
             }
-            case "rules" -> {
+            case "rules", "open_other" -> {
                 canvas.drawRoundRect(2,3,18,21,3,3,paint); canvas.drawLine(11,12,23,12,paint);
                 canvas.drawLine(19,8,23,12,paint); canvas.drawLine(19,16,23,12,paint);
                 canvas.drawLine(6,7,10,7,paint); canvas.drawLine(6,17,10,17,paint);
@@ -286,7 +286,7 @@ public final class RainbowDragView extends View {
                 path.reset();path.moveTo(4,8);path.quadTo(6,13,12,16);canvas.drawPath(path,paint);
                 canvas.drawLine(13,22,18,9,paint);canvas.drawLine(18,9,23,22,paint);canvas.drawLine(15,17,21,17,paint);
             }
-            case "copy" -> {
+            case "copy", "copy_original", "copy_clean" -> {
                 canvas.drawRoundRect(7,7,22,22,3,3,paint);path.reset();path.moveTo(17,3);path.lineTo(5,3);
                 path.quadTo(2,3,2,6);path.lineTo(2,17);canvas.drawPath(path,paint);
             }
@@ -303,6 +303,8 @@ public final class RainbowDragView extends View {
         return switch (action == null ? "none" : action) {
             case "portal" -> "模块能力"; case "share" -> "分享"; case "browser" -> "浏览器";
             case "rules" -> "对应应用"; case "lens" -> "识图"; case "translate" -> "翻译"; case "copy" -> "复制";
+            case "copy_original" -> "复制原链"; case "copy_clean" -> "纯净复制";
+            case "share_clean" -> "纯净分享"; case "open_other" -> "其他应用";
             default -> "未设置";
         };
     }

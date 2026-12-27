@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <permission android:name="io.github.yudigaga.taplusbridge.CANCEL_CAPTURE" android:protectionLevel="signature" />
     <uses-permission android:name="io.github.yudigaga.taplusbridge.CANCEL_CAPTURE" />
@@ -30,6 +31,22 @@
         <activity android:name=".drag.DragActivity" android:exported="false"
             android:theme="@style/DragTheme" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.drag" />
+        <activity android:name=".imaging.SceneImageActivity" android:exported="false"
+            android:excludeFromRecents="true" android:taskAffinity="${applicationId}.images" />
+        <activity android:name=".imaging.ReceiveImageActivity" android:exported="true"
+            android:label="图片识别" android:excludeFromRecents="true" android:taskAffinity="${applicationId}.images">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+        <!-- Initialize the bundled recognizer on demand, without a metrics transport backend. -->
+        <provider android:name="com.google.mlkit.common.internal.MlKitInitProvider"
+            android:authorities="${applicationId}.mlkitinitprovider" tools:node="remove" />
+        <service android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery" tools:node="remove" />
+        <service android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService" tools:node="remove" />
+        <receiver android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver" tools:node="remove" />
         <activity android:name=".translation.TranslationActivity" android:exported="true"
             android:theme="@style/DragTheme" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.translation" />
@@ -41,6 +58,12 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <activity android:name=".imaging.HostImageActivity" android:exported="true"
+            android:theme="@style/DragTheme" android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.scene" />
+        <activity android:name=".links.LinkToolsActivity" android:exported="true"
+            android:theme="@style/DragTheme" android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.links" />
         <activity android:name=".links.LinkChoiceActivity" android:exported="true"
             android:theme="@style/DragTheme" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.links" />

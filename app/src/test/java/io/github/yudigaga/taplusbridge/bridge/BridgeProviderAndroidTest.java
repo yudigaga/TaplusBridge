@@ -610,6 +610,77 @@ public final class BridgeProviderAndroidTest extends BridgeRobolectricFixture {
         assertEquals(BILI,rows.get(2).getString("target"));
         assertTrue(changed.getBundle("targets").isEmpty());
     }
+    @org.robolectric.annotation.Implements(className = "android.app.ApplicationPackageManager")
+    public static final class BrowserQueries extends org.robolectric.shadows.ShadowApplicationPackageManager {
+        static int catalogs, icons;
+        static final List<String> urls = new ArrayList<>();
+        static ResolveInfo browser;
+
+        @Override @org.robolectric.annotation.Implementation
+        protected List<ResolveInfo> queryIntentActivities(Intent intent, int flags) {
+            if (intent.getPackage() == null) catalogs++;
+            return super.queryIntentActivities(intent, flags);
+        }
+
+        @Override @org.robolectric.annotation.Implementation
+        protected ResolveInfo resolveActivity(Intent intent, int flags) {
+            if (!"com.example.browser".equals(intent.getPackage())) return super.resolveActivity(intent, flags);
+            urls.add(intent.getDataString());
+            return intent.getDataString().endsWith("/blocked") ? null : browser;
+        }
+
+        @Override @org.robolectric.annotation.Implementation
+        protected android.graphics.drawable.Drawable getApplicationIcon(ApplicationInfo app)
+                throws PackageManager.NameNotFoundException {
+            if ("com.example.browser".equals(app.packageName)) icons++;
+            return super.getApplicationIcon(app);
+        }
+    }
+
+    @Test @Config(shadows = BrowserQueries.class)
+    public void browserPreviewEnumeratesOncePerPageAndChecksEveryUrl() {
+        BrowserQueries.browser = actionHandler("com.example.browser", "My Browser");
+        selectBrowser();
+        ShadowBinder.setCallingUid(hostUid);
+        BrowserQueries.urls.clear();
+        BrowserQueries.catalogs = BrowserQueries.icons = 0;
+        List<String> urls = new ArrayList<>();
+        for (int i = 0; i < 64; i++) urls.add("https://ordinary.example/" + i);
+        Bundle request = new Bundle();
+        ArrayList<String> known = new ArrayList<>();
+        int pages = 0;
+        for (int i = 0; i < urls.size(); i += BridgeContract.PREVIEW_LINKS) {
+            request.putStringArrayList("links", new ArrayList<>(urls.subList(i, i + BridgeContract.PREVIEW_LINKS)));
+            request.putStringArrayList("known_targets", known);
+            Bundle result = provider.call(BridgeContract.RESOLVE_BATCH, null, request);
+            ArrayList<Bundle> rows = result.getParcelableArrayList("results");
+            assertNotNull(rows);
+            assertEquals(BridgeContract.PREVIEW_LINKS, rows.size());
+            for (Bundle row : rows) {
+                assertTrue(row.getBoolean("browser_fallback"));
+                assertEquals("com.example.browser", row.getString("target"));
+            }
+            Bundle display = result.getBundle("targets");
+            assertNotNull(display);
+            if (pages++ == 0) {
+                assertNotNull(display.getBundle("com.example.browser").getParcelable("icon"));
+                known.add("com.example.browser");
+            } else assertTrue(display.isEmpty());
+        }
+        System.out.println("browserPreview pages=" + pages + " catalogs=" + BrowserQueries.catalogs
+                + " resolutions=" + BrowserQueries.urls.size() + " icons=" + BrowserQueries.icons);
+        assertEquals(urls, BrowserQueries.urls);
+        assertEquals(1, BrowserQueries.icons);
+        assertTrue("catalog queries=" + BrowserQueries.catalogs, BrowserQueries.catalogs <= 8);
+        request.putStringArrayList("links", new ArrayList<>(List.of(urls.get(0), "https://ordinary.example/blocked")));
+        ArrayList<Bundle> rows = provider.call(BridgeContract.RESOLVE_BATCH, null, request).getParcelableArrayList("results");
+        assertEquals("com.example.browser", rows.get(0).getString("target"));
+        assertEquals("browser_unavailable", rows.get(1).getString("reason"));
+        assertTrue(new io.github.yudigaga.taplusbridge.browser.BrowserStore(context).save(""));
+        rows = provider.call(BridgeContract.RESOLVE_BATCH, null, request).getParcelableArrayList("results");
+        assertEquals("no_match", rows.get(0).getString("reason"));
+    }
+
     @Test public void previewBatchRejectsExcessDataSpoofedRequestsAndUntrustedCallers() {
         Bundle query = new Bundle();
         query.putStringArrayList("links",new ArrayList<>(List.of("https://b23.tv/one","https://b23.tv/two")));

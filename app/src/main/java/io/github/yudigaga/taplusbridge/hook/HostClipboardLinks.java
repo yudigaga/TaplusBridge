@@ -152,13 +152,15 @@ final class HostClipboardLinks {
         Context context = host.context(view);
         ArrayList<Object> merged = enhancer.mergeClipboard(context, originals);
         if (!validPolicy(current()) || session != selected || !Objects.equals(selected.text, host.content())) return;
+        boolean matched = !merged.isEmpty();
+        enhancer.appendTools(merged, null, true);
         host.replace(view, merged);
         selected.displayed = new ArrayList<>(originals);
         int count = enhancer.previewCount();
         if (context != null && selected.service instanceof Context serviceContext) {
             RecognitionReport.send(serviceContext.getApplicationContext(), "recognition_status",
                     RecognitionReport.event(selected.began, RecognitionReport.CLIPBOARD, count, count == 0
-                            ? RecognitionReport.NO_SELECTION : merged.isEmpty() ? RecognitionReport.UNMATCHED : RecognitionReport.CARDS));
+                            ? RecognitionReport.NO_SELECTION : !matched ? RecognitionReport.UNMATCHED : RecognitionReport.CARDS));
         }
         enhancer.diagnostic("publish_local", "published", null, originals.size(), merged.size(), null, null);
     }

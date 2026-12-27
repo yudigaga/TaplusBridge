@@ -79,7 +79,8 @@ public final class RecognitionReport {
         var names = new ArrayList<String>();
         for (int i = 0; i < NAMES.length; i++) if ((channels & (1 << i)) != 0) names.add(NAMES[i]);
         return STAGES[prefs.getInt("stage", 0)] + "\n" + String.join("、", names)
-                + "\n" + prefs.getInt("links", 0) + " 条链接 · "
+                + "\n" + (prefs.getInt("links", 0) == LinkExtractor.MAX_RESULTS ? "已达上限，请分批处理 · " : "")
+                + prefs.getInt("links", 0) + " 条链接 · "
                 + (prefs.getLong("sampled", 0) - prefs.getLong("began", 0)) + " 毫秒";
     }
 }

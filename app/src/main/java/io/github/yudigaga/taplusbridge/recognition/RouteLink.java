@@ -150,7 +150,7 @@ public final class RouteLink {
         } catch (IllegalArgumentException invalid) { return false; }
     }
 
-    private static String decode(String raw) {
+    static String decode(String raw) {
         StringBuilder decoded = new StringBuilder();
         for (int i = 0; i < raw.length();) {
             if (raw.charAt(i) != '%') { decoded.append(raw.charAt(i++)); continue; }

@@ -717,7 +717,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                     image = windows.captureBehindHost(atms.get(), picked, host.applicationInfo.uid);
                     if (image == null || image.isRecycled()) throw new IllegalStateException("scope_image_missing");
                     encodeImage(image, expected, picked, config, began, input, host.applicationInfo.uid,
-                            text, url, structuredUrls, risk);
+                            text, url, structuredUrls, provided.directHit(), risk);
                     image = null;
                     return;
                 } catch (ReflectiveOperationException | RuntimeException unavailable) {
@@ -726,7 +726,8 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                     event("failed", reasonOf(unavailable));
                 }
             }
-            submitCapture(expected, picked, config, began, input, host.applicationInfo.uid, text, url, structuredUrls, null, risk);
+            submitCapture(expected, picked, config, began, input, host.applicationInfo.uid, text, url, structuredUrls,
+                    provided.directHit(), null, risk);
         } catch (ReflectiveOperationException | PackageManager.NameNotFoundException | RuntimeException failure) {
             clearStore(); event("failed", reasonOf(failure));
         } finally { if (image != null && !image.isRecycled()) image.recycle(); }
@@ -754,7 +755,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
 
     private void encodeImage(Bitmap image, long expected, ScopeCaptureWindow.Snapshot picked, RuntimeSnapshot config,
                              long began, long input, int hostUid, String text, String url, String[] structuredUrls,
-                             RecordingRisk risk) {
+                             boolean directHit, RecordingRisk risk) {
         encodingImage = true;
         try {
             imageEncoder.execute(() -> {
@@ -777,7 +778,8 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
                             event("failed", reasonOf(error));
                             if (!config.linkProbeFor(picked.source) && !canDeliverLinkWithoutImage(error, text, structuredUrls)) return;
                         }
-                        submitCapture(expected, picked, config, began, input, hostUid, text, url, structuredUrls, encoded, risk);
+                        submitCapture(expected, picked, config, began, input, hostUid, text, url, structuredUrls,
+                                directHit, encoded, risk);
                     } finally {
                         Runnable pending = pendingEncoding; pendingEncoding = null;
                         if (pending != null) pending.run();
@@ -789,7 +791,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
 
     private void submitCapture(long expected, ScopeCaptureWindow.Snapshot picked, RuntimeSnapshot config,
                                long began, long input, int hostUid, String text, String url, String[] structuredUrls,
-                               byte[] png, RecordingRisk risk) {
+                               boolean directHit, byte[] png, RecordingRisk risk) {
         try {
             RuntimeSnapshot latest = captureConfiguration(expected, picked, config, began, input, risk);
             if (latest == null || (nativeSince(picked.source, began) && !latest.linkProbeFor(picked.source)
@@ -819,6 +821,7 @@ public final class SystemScopeCapture implements RuntimeServer.SourceCapture {
             data.putInt("width", size.x); data.putInt("height", size.y);
             data.putLong("captured_elapsed", SystemClock.elapsedRealtime());
             data.putLong("gesture_elapsed", began);
+            if (directHit && structuredUrls != null) data.putBoolean(ScopeCapturePayload.DIRECT_HIT_KEY, true);
             if (!text.isBlank()) data.putString("text", text);
             pendingBegan = began;
             String nonce = png != null ? store.issueImage(host.applicationInfo.uid, latest, data, png, url, structuredUrls)

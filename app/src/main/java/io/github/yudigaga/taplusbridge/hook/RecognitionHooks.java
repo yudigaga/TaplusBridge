@@ -28,7 +28,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import io.github.yudigaga.taplusbridge.probe.HostProbeAction;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Host-process-only recognition capture, local recommendation publication, and card presentation. */
@@ -51,9 +54,13 @@ public final class RecognitionHooks {
     private int reportChannels;
     private long scheduledEpoch = -1;
     private DragPick fallbackDeadlinePick;
+    private DragPick pendingDeadline;
     private long fallbackRecognitionDeadline;
     private boolean active;
     private final AutoProbeReadiness autoProbe;
+    private final Executor availabilityWorker;
+    private record ProbeCheck(DragPick pick, String source, long at) { }
+    private ProbeCheck pendingProbe;
     private final RecognitionEpochs origins=new RecognitionEpochs();
     private Field recommendationTask,segmentTask,segmenting,ocrDisposable;
     private Field hostResult, hostFinished;
@@ -159,6 +166,16 @@ public final class RecognitionHooks {
 
     RecognitionHooks(XposedModule module, Supplier<String> source, HostRecognitionEnhancer enhancer,
                      Method appInstance, Method publish) throws NoSuchMethodException {
+        this(module, source, enhancer, appInstance, publish, Executors.newSingleThreadExecutor(task -> {
+            Thread worker = new Thread(task, "TaplusBridge-availability");
+            worker.setDaemon(true);
+            return worker;
+        }));
+    }
+
+    RecognitionHooks(XposedModule module, Supplier<String> source, HostRecognitionEnhancer enhancer,
+                     Method appInstance, Method publish, Executor availabilityWorker) throws NoSuchMethodException {
+        this.availabilityWorker = availabilityWorker;
         this.module = module;
         this.source = source;
         this.enhancer = enhancer;
@@ -231,13 +248,28 @@ public final class RecognitionHooks {
                                 synchronized (sessionLock) {
                                     pickService = chain.getThisObject();
                                     dragPick = new DragPick(epoch, pickService, chain.getArg(0), SystemClock.elapsedRealtime());
-                                    fallbackDeadlinePick = null; fallbackRecognitionDeadline = 0;
+                                    pendingDeadline = fallbackDeadlinePick = null; fallbackRecognitionDeadline = 0;
                                 }
                                 captureScopeContent(chain.getArg(0), "onPickImage".equals(name), channels);
                                 rememberProbePick(chain.getArg(0), "onPickImage".equals(name));
+                                boolean direct = ScopeStructuredEvidence.direct(chain.getArg(0));
                                 List<String> structured = channels.enabled(Channel.ASSIST)
                                         ? ScopeStructuredEvidence.take(chain.getArg(0)) : java.util.List.of();
-                                enhancer.replaceStructuredPreview(structured);
+                                enhancer.replaceStructuredPreview(structured,direct);
+                                if (policy.managed() && "onPickImage".equals(name)) {
+                                    HostPicture frame=HostPicture.from(chain.getArg(0),channels.enabled(Channel.NATIVE));
+                                    enhancer.picture(frame);
+                                    if (frame!=null && frame.automaticCodes() && channels.enabled(Channel.OCR)) {
+                                        String app=safeSource();
+                                        long turn=epoch;
+                                        frame.scan(urls -> main.post(() -> {
+                                            if (turn!=epoch || !isActive() || !java.util.Objects.equals(app,safeSource())) return;
+                                            RecognitionPolicy.State latest=RecognitionPolicy.current(hostContext(),app);
+                                            if (latest.managed() && latest.identity().equals(policy.identity())
+                                                    && enhancer.scanned(frame,urls)) schedulePublish();
+                                        }));
+                                    }
+                                }
                                 Map<?, ?> properties = RecognitionPolicy.properties(chain.getArg(0));
                                 synchronized (sessionLock) {
                                     if (reportBegan == 0) reportBegan = SystemClock.elapsedRealtime();
@@ -255,8 +287,8 @@ public final class RecognitionHooks {
                         Object outcome = chain.proceed();
                         if (emptyNativeText) {
                             // The stock text consumer returns before task creation for an empty filtered pick.
-                            synchronized (sessionLock) { active = true; autoProbe.segmentComplete(epoch); }
-                            recordStatus(hostContext()); schedulePublish(); scheduleAutoProbe();
+                            synchronized (sessionLock) { active = true; }
+                            segmentComplete(hostContext());
                         }
                         return outcome;
                     });
@@ -323,6 +355,7 @@ public final class RecognitionHooks {
                         Context context = hostContext();
                         if (supported(context) && input != null) {
                             RecognitionPolicy.State policy = RecognitionPolicy.current(context, safeSource());
+                            enhancer.previewPolicy(policy.identity());
                             boolean server = policy.channels().enabled(Channel.SERVER);
                             if (policy.disabled(Channel.SERVER)) {
                                 input = new ArrayList<>();
@@ -337,9 +370,12 @@ public final class RecognitionHooks {
                                     lastServer = new ArrayList<>(input);
                                 }
                                 boolean ready = synthetic.get() || recognitionReadyForCurrentPick();
-                                replacement = ready ? enhancer.merge(context, input, safeSource()) : new ArrayList<>(input);
+                                ArrayList<Object> cards = ready ? enhancer.merge(context, input, safeSource()) : new ArrayList<>(input);
+                                replacement = cards;
+                                if (!ready) schedulePublish();
                                 if (ready && enhancer.hasPreviewLinks()) recordStatus(context,
                                         replacement.isEmpty() ? RecognitionReport.UNMATCHED : RecognitionReport.CARDS);
+                                if (ready && policy.managed()) enhancer.appendTools(cards, safeSource(), false);
                                 enhancer.diagnostic(synthetic.get() ? "publish_local" : "publish_server", "published",
                                         null, input.size(), replacement.size(), null, null);
                             }
@@ -358,10 +394,7 @@ public final class RecognitionHooks {
                     boolean enabled = !supported(context) || !RecognitionPolicy.current(context, safeSource()).disabled(Channel.SEGMENT);
                     Object result = enabled ? chain.proceed() : chain.proceed(new Object[]{new ArrayList<>(), true});
                     if (supported(context) && isActive() && currentOrigin()) {
-                        synchronized(sessionLock) { autoProbe.segmentComplete(epoch); }
-                        recordStatus(context);
-                        schedulePublish();
-                        scheduleAutoProbe();
+                        segmentComplete(context);
                     }
                     return result;
                 });
@@ -415,7 +448,10 @@ public final class RecognitionHooks {
                     if(!isActive() || Looper.myLooper()!=Looper.getMainLooper())return chain.proceed();
                     long origin; synchronized(sessionLock) { origin=epoch; ocrFinished=false; ocrText=""; }
                     Object before=ocrDisposable.get(null);
-                    Object result=origins.scoped(origin,chain::proceed);
+                    Bitmap supplied = chain.getArg(0) instanceof Bitmap bitmap ? bitmap : null;
+                    Bitmap local = supplied == null ? null : enhancer.ocrRegion(supplied);
+                    Object result=origins.scoped(origin, () -> local == supplied ? chain.proceed()
+                            : chain.proceed(new Object[]{local}));
                     Object after=ocrDisposable.get(null);
                     // subscribeWith returns this observer; observeOn(main) queues callbacks after return.
                     if(after!=null && after!=before)origins.bind(after,origin);
@@ -579,7 +615,10 @@ public final class RecognitionHooks {
                         scheduleAutoProbe();
                     }
                     if (channel == Channel.OCR && capturedEpoch >= 0) synchronized (sessionLock) {
-                        if (epoch == capturedEpoch) ocrFinished = true;
+                        if (epoch == capturedEpoch) {
+                            ocrFinished = true;
+                            schedulePublish();
+                        }
                     }
                     return result;
                 });
@@ -647,6 +686,7 @@ public final class RecognitionHooks {
             origins.reset(epoch);
             active = false;
             scheduledEpoch = -1;
+            pendingProbe = null;
             lastServer = new ArrayList<>();
             recommendationGeneration = -1;
             ocrFinished = false;
@@ -656,7 +696,7 @@ public final class RecognitionHooks {
             scopeRecommendations.clear();
             probeGeometry = false; lastPickAt = 0;
             autoProbe.reset(epoch); pickService = null; dragPick = null;
-            fallbackDeadlinePick = null; fallbackRecognitionDeadline = 0;
+            pendingDeadline = fallbackDeadlinePick = null; fallbackRecognitionDeadline = 0;
         }
         try {
             RecognitionTaskCleanup.reset(segmentTask,recommendationTask,ocrDisposable,segmenting);
@@ -672,6 +712,11 @@ public final class RecognitionHooks {
             String url = map.get("taplus_scope_link_url") instanceof String value
                     && ScopeCapturePayload.validTextUrl(value) ? value : null;
             String text = RecognitionPolicy.nativeText(result, channels);
+            if (!"1".equals(map.get("isedittext")) && !RecognitionPolicy.marked(result,"taplus_drag")) {
+                String selected = channels.enabled(Channel.ASSIST) && map.get("taplus_scope_text") instanceof String supplied
+                        ? supplied : text;
+                enhancer.selectedText(selected);
+            }
             if (text != null && text.length() > 131072) text = text.substring(0, 131072);
             synchronized (sessionLock) {
                 scopeLinkUrl = url; scopeText = text;
@@ -854,66 +899,105 @@ public final class RecognitionHooks {
         synchronized (sessionLock) { keepRecognitionVisible = true; }
     }
 
-    private void scheduleAutoProbe() {
-        final long pickedEpoch;
-        final Object nativeResult;
-        synchronized (sessionLock) {
-            if (!active || epoch == recognitionOnlyEpoch || !probeGeometry || pickService == null || !autoProbe.ready(epoch)
-                    || enhancer.hasPreviewLinks() || !HostCaptureAction.eligible(safeSource())) return;
-            pickedEpoch = epoch;
-            nativeResult = dragPick != null && dragPick.epoch == epoch ? dragPick.result : null;
-        }
-        main.post(() -> {
-            String origin = safeSource();
-            Context context = hostContext();
-            Object service = pickService;
-            if (context == null || service == null || !currentProbe(pickedEpoch, origin)) return;
-            if (nativeUrlAvailable(service, nativeResult)) return;
-            long recognitionAt = HostDragHooks.recognitionDeadline(service, nativeResult);
-            synchronized (sessionLock) {
-                if (!autoProbe.ready(pickedEpoch)) return;
-            }
+    static void invalidatePreviews() {
+        RecognitionHooks hooks = installed;
+        if (hooks != null) hooks.main.post(hooks.enhancer::invalidatePreviews);
+    }
+
+    void segmentComplete(Context context) {
+        synchronized (sessionLock) { autoProbe.segmentComplete(epoch); }
+        recordStatus(context);
+        schedulePublish();
+        scheduleAutoProbe();
+    }
+
+    private void readAvailability(Context context, String source, Consumer<Bundle> onMain) {
+        availabilityWorker.execute(() -> {
+            Bundle reply;
             try {
-                Bundle request = new Bundle(); request.putString("source", origin);
-                Bundle available = io.github.yudigaga.taplusbridge.runtime.BridgeTransport.call(context,"capture_available",request);
-                if (available == null || !available.getBoolean("enabled")) return;
-                if (recognitionAt <= 0) {
-                    long pickedAt = pickedAt();
-                    if (pickedAt <= 0) return;
-                    recognitionAt = pickedAt + available.getInt("recognition_delay",
-                            io.github.yudigaga.taplusbridge.config.DragSettings.DEFAULT_RECOGNITION_DELAY);
-                }
-                final long deadline = recognitionAt;
+                Bundle request = new Bundle();
+                request.putString("source", source);
+                reply = io.github.yudigaga.taplusbridge.runtime.BridgeTransport.call(context, "capture_available", request);
+            } catch (RuntimeException failure) { report(failure); reply = null; }
+            Bundle response = reply;
+            main.post(() -> onMain.accept(response));
+        });
+    }
+
+    private void scheduleAutoProbe() {
+        ProbeCheck check;
+        synchronized (sessionLock) {
+            if (dragPick == null || pendingProbe != null && pendingProbe.pick == dragPick) return;
+            check = new ProbeCheck(dragPick, safeSource(), pickedAt());
+            if (!sameProbePick(check) || !autoProbe.ready(epoch)) return;
+            pendingProbe = check;
+        }
+        main.post(() -> queryProbe(check));
+    }
+
+    private boolean sameProbePick(ProbeCheck check) {
+        synchronized (sessionLock) {
+            return active && epoch == check.pick.epoch && epoch != recognitionOnlyEpoch
+                    && dragPick == check.pick && pickService != null && pickService == check.pick.service
+                    && probeGeometry && check.at > 0 && lastPickAt == check.at
+                    && HostCaptureAction.eligible(check.source) && check.source.equals(safeSource());
+        }
+    }
+
+    private void queryProbe(ProbeCheck check) {
+        Context context = hostContext();
+        synchronized (sessionLock) {
+            if (pendingProbe != check) return;
+            if (context == null || !sameProbePick(check) || !autoProbe.ready(epoch)) {
+                pendingProbe = null;
+                return;
+            }
+        }
+        readAvailability(context, check.source, available -> finishProbeCheck(context, check, available));
+    }
+
+    private void finishProbeCheck(Context context, ProbeCheck check, Bundle available) {
+        Object service = check.pick.service, nativeResult = check.pick.result;
+        long pickedEpoch = check.pick.epoch;
+        String origin = check.source;
+        try {
+            long deadline;
+            synchronized (sessionLock) {
+                if (pendingProbe != check) return;
+                pendingProbe = null;
+                if (available == null || !available.getBoolean("enabled") || !sameProbePick(check)
+                        || !autoProbe.ready(pickedEpoch) || nativeUrlAvailable(service, nativeResult)) return;
+                deadline = io.github.yudigaga.taplusbridge.drag.LongPressStageSchedule.resolveRecognitionAt(
+                        HostDragHooks.recognitionDeadline(service, nativeResult), check.at,
+                        available.getInt("recognition_delay", io.github.yudigaga.taplusbridge.config.DragSettings.DEFAULT_RECOGNITION_DELAY));
+                if (deadline <= 0) return;
                 long wait = deadline - SystemClock.elapsedRealtime();
                 if (wait > 0) {
-                    main.postDelayed(() -> {
-                        if (currentProbe(pickedEpoch, origin)) scheduleAutoProbe();
-                    }, wait);
+                    // Keep the reservation while waiting, but require fresh permission at the deadline.
+                    pendingProbe = check;
+                    main.postDelayed(() -> queryProbe(check), wait);
                     return;
                 }
-                if (enhancer.hasPreviewLinks()) return;
-                synchronized (sessionLock) {
-                    if (!currentProbe(pickedEpoch, origin) || !autoProbe.claim(pickedEpoch)) return;
-                }
-                if (!HostDragHooks.claimNativeProbe(service, nativeResult)) return;
-                HostProbeAction.start(context, service, origin, pickedAt(), deadline,
-                        () -> currentProbe(pickedEpoch, origin) && autoProbe.current(pickedEpoch)
-                                && !nativeUrlAvailable(service, nativeResult),
-                        () -> HostDragHooks.dismissPreviewForLinkProbe(service, nativeResult, origin),
-                        url -> acceptProbeUrl(pickedEpoch, origin, url),
-                        () -> {
-                            if (!currentProbe(pickedEpoch, origin)) return;
-                            HostDragHooks.offerRecognizedLinks(service, nativeResult, enhancer.capturedLinks());
-                            HostDragHooks.nativeProbeCompleted(service, nativeResult);
-                        });
-            } catch (RuntimeException failure) { report(failure); }
-        });
+                if (!autoProbe.claim(pickedEpoch)) return;
+            }
+            if (!HostDragHooks.claimNativeProbe(service, nativeResult)) return;
+            HostProbeAction.start(context, service, origin, check.at, deadline,
+                    () -> sameProbePick(check) && autoProbe.current(pickedEpoch)
+                            && !nativeUrlAvailable(service, nativeResult),
+                    () -> HostDragHooks.dismissPreviewForLinkProbe(service, nativeResult, origin),
+                    url -> acceptProbeUrl(pickedEpoch, origin, url),
+                    () -> {
+                        if (!sameProbePick(check)) return;
+                        HostDragHooks.offerRecognizedLinks(service, nativeResult, enhancer.capturedLinks());
+                        HostDragHooks.nativeProbeCompleted(service, nativeResult);
+                    });
+        } catch (RuntimeException failure) { report(failure); }
     }
 
     private void schedulePublish() {
         final long capturedEpoch;
         synchronized (sessionLock) {
-            if (!active || !enhancer.hasPreviewLinks()
+            if (!active || !enhancer.hasSceneContent()
                     || scheduledEpoch == epoch) return;
             capturedEpoch = epoch;
             scheduledEpoch = capturedEpoch;
@@ -936,7 +1020,11 @@ public final class RecognitionHooks {
             long wait = recognitionAt - SystemClock.elapsedRealtime();
             if (wait > 0) {
                 main.postDelayed(() -> {
-                    synchronized (sessionLock) { if (scheduledEpoch == capturedEpoch) scheduledEpoch = -1; }
+                    synchronized (sessionLock) {
+                        if (scheduledEpoch != capturedEpoch) return;
+                        scheduledEpoch = -1;
+                        if (!active || epoch != capturedEpoch || dragPick != selected) return;
+                    }
                     schedulePublish();
                 }, wait);
                 return;
@@ -981,21 +1069,26 @@ public final class RecognitionHooks {
         if (cachedFallback > 0) return cachedFallback;
         Context context = hostContext();
         if (context == null || selected.pickedAt() < 0) return 0;
-        try {
-            Bundle request = new Bundle(); request.putString("source", safeSource());
-            Bundle available = io.github.yudigaga.taplusbridge.runtime.BridgeTransport.call(context,
-                    "capture_available", request);
-            if (available == null) return 0;
-            long fallback = io.github.yudigaga.taplusbridge.drag.LongPressStageSchedule.resolveRecognitionAt(
-                    0, selected.pickedAt(), available.getInt("recognition_delay", -1));
-            if (fallback <= 0) return 0;
+        String origin = safeSource();
+        synchronized (sessionLock) {
+            if (!active || dragPick != selected || pendingDeadline == selected) return 0;
+            pendingDeadline = selected;
+        }
+        readAvailability(context, origin, available -> {
             synchronized (sessionLock) {
-                if (active && dragPick == selected) {
-                    fallbackDeadlinePick = selected; fallbackRecognitionDeadline = fallback;
-                } else return 0;
+                if (pendingDeadline != selected) return;
+                pendingDeadline = null;
+                if (!active || dragPick != selected || epoch != selected.epoch || available == null
+                        || !java.util.Objects.equals(origin, safeSource())) return;
+                long fallback = io.github.yudigaga.taplusbridge.drag.LongPressStageSchedule.resolveRecognitionAt(
+                        0, selected.pickedAt(), available.getInt("recognition_delay", -1));
+                if (fallback <= 0) return;
+                fallbackDeadlinePick = selected;
+                fallbackRecognitionDeadline = fallback;
             }
-            return fallback;
-        } catch (RuntimeException failure) { report(failure); return 0; }
+            schedulePublish();
+        });
+        return 0;
     }
 
     /** Framework-owned scope/drag delivery has already passed the physical recognition deadline. */

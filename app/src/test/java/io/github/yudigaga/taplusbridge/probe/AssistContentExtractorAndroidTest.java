@@ -16,6 +16,67 @@ import static org.junit.Assert.*;
 public final class AssistContentExtractorAndroidTest {
     private static final int WINDOW_X = 30, WINDOW_Y = 70;
 
+    @Test public void browserPointMayRequestOnlyItsOwnHitTestAndNeverReturnsThePageSummary() {
+        Node root = node(0, 0, 400, 800, null);
+        Node page = node(0, 0, 400, 800, "https://page.example/not-the-hit");
+        page.className = "android.webkit.WebView";
+        page.hrefs = List.of("https://page.example/another");
+        page.point = new android.os.ResultReceiver(null);
+        root.children.add(page);
+        var selected = inspect(root, 90, 150);
+        assertSame(page.point, selected.point());
+        assertEquals(SystemAssistContent.Result.EMPTY, selected.result());
+        page.blocked = true;
+        assertNull(inspect(root, 90, 150).point());
+        page.blocked = false;
+        Node input = node(0, 0, 400, 200, "password");
+        input.inputType = 0x81;
+        page.children.add(input);
+        assertNull(inspect(root, 90, 150).point());
+    }
+
+    @Test public void aCoveredOrOffscreenViewCannotOfferItsPointCallback() {
+        Node root = node(0, 0, 400, 800, null);
+        Node under = node(0, 0, 400, 150, "https://covered.example/link");
+        under.point = new android.os.ResultReceiver(null);
+        root.children.add(under);
+        root.children.add(node(0, 0, 400, 150, "overlay"));
+        assertNull(inspect(root, 90, 150).point());
+        assertNull(inspect(root, 90, 500).point());
+    }
+
+    @Test public void cardPaddingCannotReadASeparateWebViewport() {
+        Node root = node(0, 0, 400, 800, null);
+        Node card = node(0, 0, 360, 180, null);
+        Node page = node(20, 40, 320, 120, "unrelated page body");
+        page.className = "android.webkit.WebView";
+        card.children.add(page); root.children.add(card);
+        assertEquals(SystemAssistContent.Result.EMPTY, read(root, WINDOW_X + 5, WINDOW_Y + 5));
+    }
+    @Test public void translatedPointBelongsToTheVisualLeafOnly() {
+        Node root = node(0, 0, 400, 800, null);
+        Node label = node(0, 0, 320, 60, "link");
+        label.shift = new AssistContentExtractor.Translation(0, 90);
+        label.point = new android.os.ResultReceiver(null);
+        root.children.add(label);
+        assertSame(label.point, inspect(root, WINDOW_X + 30, WINDOW_Y + 110).point());
+        assertNull(inspect(root, WINDOW_X + 30, WINDOW_Y + 20).point());
+    }
+
+    @Test public void twoIndependentOverlappingPanesCannotClaimTheSameTranslatedLink() {
+        Node root = node(0, 0, 400, 800, null);
+        Node pane = node(0, 0, 400, 800, null);
+        pane.className = "android.widget.ScrollView";
+        pane.children.add(node(0, 0, 400, 300, "https://background.example/wrong"));
+        Node floating = node(0, 0, 380, 400, null);
+        floating.className = "androidx.recyclerview.widget.RecyclerView";
+        Node title = node(0, 0, 320, 80, "https://foreground.example/item");
+        title.shift = new AssistContentExtractor.Translation(0, 100);
+        floating.children.add(title);
+        root.children.addAll(List.of(pane, floating));
+        assertEquals(SystemAssistContent.Result.EMPTY, read(root, WINDOW_X + 20, WINDOW_Y + 140));
+    }
+
     @Test public void emptyLeafTextFallsBackToItsOwnDescriptionAndActualLinks() {
         Node root = node(0, 0, 400, 800, null);
         Node label = node(0, 100, 300, 80, "  ");
@@ -512,8 +573,9 @@ public final class AssistContentExtractorAndroidTest {
         final CharSequence text;
         CharSequence description;
         final List<Node> children = new ArrayList<>();
-        int scrollY, inputType;
-        boolean visible = true, blocked, editable;
+        int scrollX, scrollY, inputType;
+        boolean visible = true, blocked, editable, clickable;
+        android.os.ResultReceiver point;
         AssistContentExtractor.Translation shift = AssistContentExtractor.Translation.NONE;
         String className = "android.widget.TextView";
         List<String> hrefs = List.of();
@@ -524,7 +586,9 @@ public final class AssistContentExtractorAndroidTest {
         public int top() { return top; }
         public int width() { return width; }
         public int height() { return height; }
-        public int scrollX() { return 0; }
+        public int scrollX() { return scrollX; }
+        public boolean clickable() { return clickable; }
+        public android.os.ResultReceiver point() { return point; }
         public int scrollY() { return scrollY; }
         public boolean visible() { return visible; }
         public boolean blocked() { return blocked || !AssistContentExtractor.Translation.NONE.equals(shift); }

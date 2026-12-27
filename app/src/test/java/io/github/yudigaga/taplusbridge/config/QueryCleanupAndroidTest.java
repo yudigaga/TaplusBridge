@@ -13,6 +13,67 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35)
 public class QueryCleanupAndroidTest {
+    @Test public void selectedSiteFieldsNeverRemoveIdentifiersPasswordsOrUniversalNames() {
+        for (String[] sample : List.of(
+                new String[]{"https://www.douyin.com/video/12?modal_id=13", "share_iid=1&share_app_id=2&share_link_id=x"},
+                new String[]{"https://www.xiaohongshu.com/explore/1?noteId=1", "share_from_user_hidden=1&share_id=abc&xsec_source=pc_share"},
+                new String[]{"https://m.weibo.cn/detail/4?id=4&weibo_id=4", "wm=1&luicode=2&lfid=3"},
+                new String[]{"https://zhuanlan.zhihu.com/p/1?answer_id=2", "utm_psn=1&utm_oi=2"},
+                new String[]{"https://mp.weixin.qq.com/s?__biz=a&mid=2&idx=1&sn=xx", "scene=2&from=singlemessage&isappinstalled=1"})) {
+            String keep = sample[0] + "&source=keep&pwd=p%2B&code=A&ref=abc#part";
+            String remove = sample[1];
+            assertEquals(keep, QueryCleanup.defaults().clean(keep.replace("#part", "&" + remove + "#part")));
+            String unrelated = "https://unrelated.example/?from=feed&" + remove;
+            assertEquals(unrelated, QueryCleanup.defaults().clean(unrelated));
+        }
+        String signed = "https://www.xiaohongshu.com/explore/1?xsec_token=abc&share_id=z&utm_source=x";
+        assertEquals(signed, QueryCleanup.defaults().clean(signed));
+    }
+
+    @Test public void exclusionsRoundTripAndErrorsReferToPhysicalLines() {
+        QueryCleanup draft = QueryCleanup.fromEditor(true, "blog.example ref", "BLOG.example\nmp.weixin.qq.com");
+        QueryCleanup stored = QueryCleanup.parse(draft.toJson());
+        assertEquals("blog.example\nmp.weixin.qq.com", stored.exceptionsText());
+        String link = "https://sub.blog.example/p?utm_source=abc&ref=1";
+        assertEquals(link, stored.clean(link));
+        assertTrue(stored.excludes(link));
+        assertTrue(QueryCleanup.fromEditor(false, "", "BLOG.example").excludes(link));
+        assertFalse(stored.excludes("https://blog.example.invalid/?utm_source=abc"));
+        assertTrue(stored.preview(link).reason().contains("例外"));
+        assertEquals("https://notblog.example/p?ref=1", stored.clean(link.replace("sub.", "not")));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> QueryCleanup.fromEditor(true, "a.example extra\r\n\r\nb.example sig")).getMessage().contains("第 3 行"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> QueryCleanup.fromEditor(true, "", "\n*.example")).getMessage().contains("第 2 行"));
+    }
+
+    @Test public void explicitPreviewDecodesOnlyClearWrappersAndExplainsEverySkip() {
+        QueryCleanup draft = QueryCleanup.fromEditor(true, "news.example extra", "keep.example");
+        String target = "https://news.example/path?a=1+2&utm_source=x&extra=y&pwd=a%2Bb#z";
+        String nested = wrap(wrap("https://link.zhihu.com/?target=" + android.net.Uri.encode(target)));
+        QueryCleanup.Preview preview = draft.preview(nested);
+        assertEquals(3, preview.redirects());
+        assertEquals(List.of("utm_source", "extra"), preview.removed());
+        assertEquals("https://news.example/path?a=1+2&pwd=a%2Bb#z", preview.url());
+        assertEquals(nested, draft.clean(nested));
+        assertEquals(nested, draft.forRouting(nested).url());
+        String withPassword = wrap(target) + "&pwd=123";
+        assertEquals(withPassword, QueryCleanup.fromEditor(true, "s.example url").preview(withPassword).url());
+        for (String original : List.of(wrap(target) + "&url=https://other.example/",
+                wrap(wrap(target) + "&s%69gn=1"), wrap(target) + "&pwd=123",
+                wrap(target.replace("news.", "keep.")), wrap(wrap(nested)),
+                wrap("javascript:alert(1)"), wrap("https://user@bad.example/"),
+                "https://news.example/login?redirect_uri=https%3A%2F%2Ftarget.example",
+                "https://news.example/article?url=" + android.net.Uri.encode(target))) {
+            QueryCleanup.Preview skipped = draft.preview(original);
+            assertEquals(original, skipped.url());
+            assertTrue(skipped.removed().isEmpty());
+            assertFalse(skipped.reason().isEmpty());
+        }
+    }
+
+    private static String wrap(String url) { return "https://s.example/go?url=" + android.net.Uri.encode(url); }
+
     private static final String INPUT = "HTTPS://A.example:8080/p%2F?x=1+2&utm_source=feed&x=%2f&%73pm=9&spm=8&flag#top?spm=3";
     private static final String CLEAN = "HTTPS://A.example:8080/p%2F?x=1+2&x=%2f&flag#top?spm=3";
     private static final String RULES = "A.example utm_source spm\nb.example fbclid";

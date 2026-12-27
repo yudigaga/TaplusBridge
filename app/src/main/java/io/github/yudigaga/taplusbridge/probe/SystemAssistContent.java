@@ -9,6 +9,7 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import io.github.yudigaga.taplusbridge.BuildConfig;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
@@ -16,6 +17,7 @@ import io.github.yudigaga.taplusbridge.hook.ScopeCapturePayload;
 import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
 import io.github.yudigaga.taplusbridge.recognition.RecognitionReport;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
+import io.github.yudigaga.taplusbridge.selection.SourceTouch;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.LinkedHashSet;
@@ -26,6 +28,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -35,7 +38,8 @@ public final class SystemAssistContent {
     static final int MAX_TEXT = 131072, MAX_LINKS = ScopeCapturePayload.MAX_STRUCTURED_URLS;
     static final long RESPONSE_TIMEOUT = 2000, RESULT_TTL = 30000;
 
-    public record Result(String text, List<String> structuredLinks) {
+    public record Result(String text, List<String> structuredLinks, boolean directHit) {
+        public Result(String text, List<String> structuredLinks) { this(text, structuredLinks, false); }
         public static final Result EMPTY = new Result("", List.of());
         public Result {
             text = bounded(text == null ? "" : text.trim(), MAX_TEXT);
@@ -45,6 +49,7 @@ public final class SystemAssistContent {
                 if (accepted.size() >= MAX_LINKS) break;
             }
             structuredLinks = List.copyOf(accepted);
+            directHit = directHit && !structuredLinks.isEmpty();
         }
         public List<String> links() {
             LinkedHashSet<String> accepted = new LinkedHashSet<>(structuredLinks);
@@ -258,11 +263,60 @@ public final class SystemAssistContent {
                     }
                     AssistContentExtractor.Extraction extraction = extractor.extract(structure, run.target);
                     check.validate(run.target);
+                    if (extraction != null && extraction.point() != null && run.device >= 0
+                            && physical != null && physical.soleStream(0, run.device, run.down)) {
+                        requestPoint(run, extraction);
+                        return;
+                    }
                     finish(run, extraction == null ? Result.EMPTY : extraction.result(), "received",
                             extraction == null ? null : extraction.emptyReason());
                 } catch (ReflectiveOperationException | RuntimeException invalid) { finish(run, Result.EMPTY, "unavailable"); }
             });
         } catch (RuntimeException busy) { finish(run, Result.EMPTY, "reader_busy"); }
+    }
+
+    private void requestPoint(Run run, AssistContentExtractor.Extraction extraction) {
+        synchronized (lock) { if (active != run || run.complete || !live(run)) return; }
+        PointReply receiver = new PointReply(run.target.uid, worker, url -> {
+            synchronized (lock) { if (active != run || run.complete || !live(run)) return; }
+            try {
+                check.validate(run.target);
+                Result result = extraction.result();
+                if (url != null && physical.soleStream(0, run.device, run.down)
+                        && io.github.yudigaga.taplusbridge.recognition.RouteLink.validHttp(url)
+                        && ScopeCapturePayload.validTextUrl(url)) {
+                    LinkedHashSet<String> ordered = new LinkedHashSet<>();
+                    ordered.add(url); ordered.addAll(result.structuredLinks());
+                    result = new Result(result.text(), List.copyOf(ordered), true);
+                }
+                finish(run, result, "received", extraction.emptyReason());
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                finish(run, Result.EMPTY, "unavailable");
+            }
+        });
+        worker.postDelayed(() -> receiver.finish(null), 400);
+        extraction.point().send(1, SourceTouch.request(run.target.source, run.down, run.device,
+                run.target.x, run.target.y, receiver));
+    }
+
+    /** Release the gesture and content even if the source keeps the callback after its deadline. */
+    private static final class PointReply extends ResultReceiver {
+        private final AtomicReference<Consumer<String>> pending;
+        private final int uid;
+        private final Handler worker;
+        PointReply(int uid, Handler worker, Consumer<String> complete) {
+            super(null);
+            this.uid = uid; this.worker = worker; pending = new AtomicReference<>(complete);
+        }
+        @Override protected void onReceiveResult(int code, Bundle data) {
+            if (Binder.getCallingUid() != uid || pending.get() == null) return;
+            try { finish(code == 1 && data != null && data.size() == 1 ? data.getString("url") : null); }
+            catch (RuntimeException malformed) { finish(null); }
+        }
+        void finish(String url) {
+            Consumer<String> complete = pending.getAndSet(null);
+            if (complete != null) worker.post(() -> complete.accept(url));
+        }
     }
 
     private void timeout(Run run) {

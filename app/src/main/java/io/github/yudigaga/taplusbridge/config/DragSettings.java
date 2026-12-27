@@ -17,7 +17,8 @@ public final class DragSettings {
     public static final String KEY = "drag_settings";
     public static final String MASK_WINDOW_PREFIX = "TaplusBridge:DragMask:";
     public static final List<String> DIRECTIONS = List.of("up", "down", "left", "right");
-    public static final List<String> ACTIONS = List.of("none", "portal", "share", "browser", "rules", "lens", "translate", "copy");
+    public static final List<String> ACTIONS = List.of("none", "portal", "share", "browser", "rules", "lens", "translate",
+            "copy", "copy_original", "copy_clean", "share_clean", "open_other");
     public static final int MAX_TARGETS = 128, MAX_BYTES = 64_000;
     public static final int DEFAULT_RECOGNITION_DELAY = 2_000, DEFAULT_DRAG_DELAY = 2_000;
     public static final int MIN_STAGE_DELAY = 100, MAX_STAGE_DELAY = 10_000;

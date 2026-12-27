@@ -13,6 +13,8 @@ import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import io.github.yudigaga.taplusbridge.config.AppPolicies
+import io.github.yudigaga.taplusbridge.config.DragSettings
+import top.yukonga.miuix.kmp.preference.RadioButtonPreference
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels
 import io.github.yudigaga.taplusbridge.hook.HostPolicy
 import top.yukonga.miuix.kmp.basic.*
@@ -78,10 +80,36 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
     var probe by rememberSaveable { mutableStateOf<Boolean?>(initial.linkProbe()) }
     var customRecognition by rememberSaveable { mutableStateOf<Int?>(initial.recognitionDelay()) }
     var customDrag by rememberSaveable { mutableStateOf<Int?>(initial.dragDelay()) }
+    var actions by rememberSaveable { mutableStateOf<Map<String, String>>(HashMap(initial.actions())) }
+    var side by rememberSaveable { mutableStateOf<String?>(null) }
     var preset by rememberSaveable { mutableStateOf(TimingPreset.forDelays(customRecognition, customDrag)) }
     val recognition = preset.recognition ?: customRecognition
     val drag = preset.drag ?: customDrag
     var error by rememberSaveable { mutableStateOf("") }
+    val direction = side
+    if (direction != null) {
+        OverlayDialog(show = true, title = directionLabel(direction) + "操作", onDismissRequest = { side = null }) {
+            Column {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = LocalWindowInfo.current.containerDpSize.height * .56f)
+                    .testTag("policy.actions")) {
+                    items(listOf("inherit") + DragSettings.ACTIONS, key = { it }) { action ->
+                        RadioButtonPreference(
+                            title = if (action == "inherit") "继承全局 · " + dragActionLabel(global.action(direction))
+                                else dragActionLabel(action),
+                            selected = (actions[direction] ?: "inherit") == action,
+                            onClick = {
+                                actions = HashMap(actions).apply {
+                                    if (action == "inherit") remove(direction) else put(direction, action)
+                                }
+                                side = null
+                            }, modifier = Modifier.testTag("policy.action.$action"))
+                    }
+                }
+                TextButton("取消", { side = null }, Modifier.fillMaxWidth())
+            }
+        }
+        return
+    }
     OverlayDialog(show = true, title = label ?: source, onDismissRequest = cancel) {
         Column(Modifier.fillMaxWidth().heightIn(max = LocalWindowInfo.current.containerDpSize.height * .65f),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -98,6 +126,12 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                 item {
                     ChannelChoice("不可见点击取链", "probe", probe, globalProbe) { probe = it }
                     QuietText("开启后，未取得链接时可能在松手后点击来源页面的原位置。")
+                }
+                item { SectionLabel(if (global.enabled) "方向动作" else "方向动作 · 全局拖动已关闭") }
+                items(DragSettings.DIRECTIONS, key = { it }) { key ->
+                    ArrowPreference(title = directionLabel(key), summary = actions[key]?.let { dragActionLabel(it) }
+                        ?: "继承全局 · " + dragActionLabel(global.action(key)),
+                        onClick = { side = key }, modifier = Modifier.testTag("policy.direction.$key"))
                 }
                 item { SectionLabel(if (recognition == null && drag == null) "阶段计时 · 继承全局" else "阶段计时") }
                 item {
@@ -130,6 +164,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                         probe = null
                         customRecognition = null
                         customDrag = null
+                        actions = hashMapOf()
                         preset = TimingPreset.CUSTOM
                     }, Modifier.fillMaxWidth().testTag("policy.reset"))
                 }
@@ -138,7 +173,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton("取消", cancel, Modifier.weight(1f).testTag("policy.cancel"))
                 TextButton("保存策略", {
-                    try { save(AppPolicies.Overrides(ocr, probe, recognition, drag)) }
+                    try { save(AppPolicies.Overrides(ocr, probe, recognition, drag, actions)) }
                     catch (failure: RuntimeException) { error = failure.message ?: "策略保存失败，请重试" }
                 }, Modifier.weight(1f).testTag("policy.save"), colors = ButtonDefaults.textButtonColorsPrimary())
             }

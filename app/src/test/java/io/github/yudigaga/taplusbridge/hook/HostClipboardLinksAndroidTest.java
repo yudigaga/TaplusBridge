@@ -83,7 +83,11 @@ public final class HostClipboardLinksAndroidTest {
         assertTrue(host.replacements.isEmpty());
         helper.shown(view);
         assertEquals(1, host.replacements.size());
-        assertEquals(1, host.replacements.get(0).size());
+        assertEquals(2, host.replacements.get(0).size());
+        var tools = HostRecognitionEnhancer.linkCard(host.replacements.get(0).get(1));
+        assertTrue(tools.tools());
+        assertTrue(tools.clipboard());
+        assertEquals(List.of(WEB), tools.links());
         Model local = (Model) host.replacements.get(0).get(0);
         assertEquals(WEB, local.detailUrl); assertEquals("com.example.reader", local.packageName);
         helper.shown(view);

@@ -151,12 +151,18 @@ public final class TaplusModule extends XposedModule {
         HostRecognitionEnhancer.LinkCard local = HostRecognitionEnhancer.linkCard(info);
         if (local == null && HostRecognitionEnhancer.isOwnedLinkCard(info)) return null;
         if (local != null) {
-            if (local.links().size() > 1) {
+            if (local.picture() != null) {
+                Intent image = local.picture().handoff(context,local.source(),local.identity());
+                if (image == null) android.widget.Toast.makeText(context,"图片已失效，请重新长按",android.widget.Toast.LENGTH_SHORT).show();
+                return image;
+            }
+            if (local.tools() || local.links().size() > 1) {
                 Bundle request = new Bundle();
+                if (local.evidence() != null) request.putBundle("evidence",local.evidence());
                 request.putStringArrayList("links", new java.util.ArrayList<>(local.links()));
                 if (local.source() != null) request.putString("source", local.source());
                 request.putBoolean("clipboard", local.clipboard());
-                Bundle response = BridgeTransport.call(context, "link_choice_prepare", request);
+                Bundle response = BridgeTransport.call(context, local.tools() ? "link_tools_prepare" : "link_choice_prepare", request);
                 @SuppressWarnings("deprecation") Intent chooser = response == null ? null : response.getParcelable("direct");
                 if (chooser == null) android.widget.Toast.makeText(context, "链接选择界面不可用，请确认模块已启用且未被冻结", android.widget.Toast.LENGTH_LONG).show();
                 return chooser;

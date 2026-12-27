@@ -7,6 +7,22 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class LinkExtractorTest {
+    @Test public void pastedFilesSplitOnlyAfterACompleteTerminator() {
+        String a = "ed2k://|file|a，b、c.zip|123|0123456789ABCDEF0123456789ABCDEF|/";
+        String b = "ed2k://|file|d.bin|234|FEDCBA9876543210FEDCBA9876543210|/";
+        for (String sep : List.of("，", "、", ",", "；", "\u3000", "\u00a0", "\n")) {
+            assertEquals(List.of(a, b), LinkExtractor.extract("下载 " + a + sep + b));
+            assertEquals(List.of(a, b), LinkExtractor.sharedText(a + sep + b));
+        }
+    }
+
+    @Test public void standaloneLinesKeepLiteralTerminalPunctuationAcrossEntries() {
+        String a = "https://a.example/p?sig=x!", b = "https://b.example/p?x=Z;";
+        assertEquals(List.of(a,b), LinkExtractor.extract(a + "\r\n" + b));
+        assertEquals(List.of(a,b), LinkExtractor.sharedText(a + "\r\n" + b));
+        assertEquals(List.of("https://a.example/p"), LinkExtractor.extract("see https://a.example/p!"));
+    }
+
     @Test public void pastedEd2kFileNamesCanContainSpacesAndEscapedDots() {
         String first = "ed2k://|file|www.example.org@【中文%20示例】第1部.zip|12172173747|0123456789ABCDEF0123456789ABCDEF|/";
         String second = "ed2k://|file|www.example.org@【中文%20示例】第2部.zip|13380544210|FEDCBA9876543210FEDCBA9876543210|/";
@@ -49,15 +65,15 @@ public class LinkExtractorTest {
 
     @Test public void sharedTextReportsOverflowInsteadOfSubmittingAPartialSelection() {
         StringBuilder lines = new StringBuilder(), anchors = new StringBuilder();
-        for (int i=0; i<64; i++) {
+        for (int i=0; i<256; i++) {
             String url = "https://example.org/" + i;
             lines.append(url).append("\r\n");
             anchors.append("<a href='").append(url).append("'>read</a>");
         }
-        assertEquals(64, LinkExtractor.sharedText(lines + "https://example.org/1").size());
-        assertEquals(64, LinkExtractor.sharedText(anchors.toString()).size());
-        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(lines + "https://example.org/64"));
-        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(anchors + "<a href='https://example.org/64'>read</a>"));
+        assertEquals(256, LinkExtractor.sharedText(lines + "https://example.org/1").size());
+        assertEquals(256, LinkExtractor.sharedText(anchors.toString()).size());
+        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(lines + "https://example.org/256"));
+        assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText(anchors + "<a href='https://example.org/256'>read</a>"));
         assertThrows(IllegalArgumentException.class, () -> LinkExtractor.sharedText("x".repeat(131073)));
         assertEquals(List.of(), LinkExtractor.sharedText(""));
         assertEquals(List.of("https://example.org/path?sig=a%2fb!"), LinkExtractor.sharedText("https://example.org/path?sig=a%2fb!"));
@@ -198,11 +214,11 @@ public class LinkExtractorTest {
         assertTrue(LinkExtractor.extract("x".repeat(LinkExtractor.MAX_INPUT_LENGTH + 1)).isEmpty());
         assertTrue(LinkExtractor.extract("https://example.com/" + "x".repeat(LinkExtractor.MAX_URL_LENGTH)).isEmpty());
         StringBuilder many = new StringBuilder();
-        for (int i = 0; i < 80; i++) many.append("https://example.com/").append(i).append(' ');
+        for (int i = 0; i < 300; i++) many.append("https://example.com/").append(i).append(' ');
         List<String> urls = LinkExtractor.extract(many.toString());
-        assertEquals(64, urls.size());
+        assertEquals(256, urls.size());
         assertEquals("https://example.com/0", urls.get(0));
-        assertEquals("https://example.com/63", urls.get(63));
+        assertEquals("https://example.com/255", urls.get(255));
         assertTrue(LinkExtractor.extract(null).isEmpty());
     }
 }

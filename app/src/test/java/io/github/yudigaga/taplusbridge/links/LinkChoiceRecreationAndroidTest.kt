@@ -64,6 +64,36 @@ class LinkChoiceRecreationAndroidTest {
         LinkChoiceActivity::class.java, LinkChoiceRequests.prepare(context, links, null, false),
     ).setup().also { ShadowLooper.idleMainLooper() }
 
+    @Test fun cloudActionsUseTheConfiguredReceiverWithoutPuttingTheAddressInActivityExtras() {
+        val url = "https://reader.example/post?utm_source=feed&item=A%2fb!"
+        val intent = LinkToolsActivity.destination(context,url,null)!!
+        assertEquals(setOf("token"),intent.extras!!.keySet())
+        val request = BridgeProvider.consume(context,intent.getStringExtra("token"))
+        val plan = LaunchPlanner.plan(context,request)
+        assertEquals(target,plan.targetPackage())
+        assertEquals("https://reader.example/post?item=A%2fb!",plan.target().dataString)
+        assertNull(LinkToolsActivity.destination(context,"javascript:alert(1)",null))
+    }
+
+    @Test fun validToolsRequestCanCopyWithoutOpeningAndCannotBeReplayed() {
+        val url = "https://reader.example/post?utm_source=feed&item=A%2fb!"
+        val request = LinkChoiceRequests.prepareTools(context, url, null)
+        Robolectric.buildActivity(LinkToolsActivity::class.java, request).setup().use { controller ->
+            ShadowLooper.idleMainLooper()
+            assertFalse(controller.get().isFinishing)
+            compose.onNodeWithTag("tools.original").assertTextContains(url)
+            compose.onNodeWithTag("tools.list").performScrollToNode(hasTestTag("tools.copyClean"))
+            compose.onNodeWithTag("tools.copyClean").performClick()
+            val copied = context.getSystemService(android.content.ClipboardManager::class.java).primaryClip!!
+            assertEquals("https://reader.example/post?item=A%2fb!",copied.getItemAt(0).text.toString())
+            assertNull(Shadows.shadowOf(controller.get()).nextStartedActivity)
+            compose.onNodeWithTag("tools.close").performClick()
+        }
+        Robolectric.buildActivity(LinkToolsActivity::class.java, request).create().use {
+            assertTrue(it.get().isFinishing)
+        }
+    }
+
     @Test fun twoUncheckedItemsStayOutOfTheDeliveredGroupAfterRecreation() {
         val links = (1..5).map { magnet + it }
         show(links + ed2k + "https://reader.example/article").use { controller ->
@@ -121,7 +151,10 @@ class LinkChoiceRecreationAndroidTest {
         browser(link)
         show(listOf(link)).use { controller ->
             compose.onNodeWithTag("drag.menu.item.0").performClick()
-            assertNull(Shadows.shadowOf(controller.get()).nextStartedActivity)
+            val tools = Shadows.shadowOf(controller.get()).nextStartedActivity
+            assertEquals(LinkToolsActivity::class.java.name, tools.component?.className)
+            assertEquals(setOf("token"), tools.extras?.keySet())
+            assertEquals(listOf(link), LinkChoiceRequests.consume(context, tools.getStringExtra("token")).getStringArrayList("links"))
         }
         Robolectric.buildActivity(LinkChoiceActivity::class.java, share(link)).setup().use { controller ->
             ShadowLooper.idleMainLooper()
@@ -174,15 +207,92 @@ class LinkChoiceRecreationAndroidTest {
         }
     }
 
-    @Test fun oversizedGroupKeepsExplicitCopyStepAndNeverLaunchesAutomatically() {
+    @Test fun oversizedSelectionWaitsForEachConfirmationAndPreservesRemainingLinksAcrossRecreation() {
         val links = (1..5).map { magnet + it + "x".repeat(5000) }
         show(links).use { controller ->
             compose.onNodeWithTag("drag.menu.execute").performClick()
-            compose.onNodeWithText("已选链接超过 24 Ki 字符，请分批添加").assertExists()
+            compose.onNodeWithText("第 1 / 2 批").assertExists()
             controller.recreate()
-            compose.onNodeWithText("复制已选链接").assertExists()
+            assertNull(Shadows.shadowOf(controller.get()).nextStartedActivity)
+            compose.onNodeWithTag("drag.menu.item.0").performClick()
+            val shadow = Shadows.shadowOf(controller.get())
+            val first = shadow.nextStartedActivity
+            assertEquals(links.take(4), BridgeProvider.consume(context, first.getStringExtra("token")).getStringArrayList("links"))
+            assertNull(shadow.nextStartedActivity)
+            controller.pause()
+            shadow.receiveResult(first, android.app.Activity.RESULT_OK, Intent())
+            controller.resume()
+            compose.onNodeWithText("第 2 / 2 批").assertExists()
+            controller.recreate()
+            compose.onNodeWithText("第 2 / 2 批").assertExists()
+            assertNull(Shadows.shadowOf(controller.get()).nextStartedActivity)
+            compose.onNodeWithTag("drag.menu.item.0").performClick()
+            val last = Shadows.shadowOf(controller.get()).nextStartedActivity
+            val tail = BridgeProvider.consume(context, last.getStringExtra("token"))
+            assertEquals(links.last(), LaunchPlanner.plan(context, tail).target().dataString)
+            assertTrue(controller.get().isFinishing)
+        }
+    }
+
+    @Test fun cancelledTransitKeepsTheSameUnsentBatchAndOnlyExplicitlyExcludesHashDuplicates() {
+        val links = (1..103).map { magnet + it }
+        show(links).use { controller ->
+            compose.onNodeWithTag("drag.menu.execute").performClick()
+            compose.onNodeWithText("第 1 / 2 批").assertExists()
+            compose.onNodeWithTag("drag.menu.item.0").performClick()
+            val shadow = Shadows.shadowOf(controller.get())
+            val first = shadow.nextStartedActivity
+            assertEquals(links.take(64), BridgeProvider.consume(context, first.getStringExtra("token")).getStringArrayList("links"))
+            controller.pause()
+            shadow.receiveResult(first, android.app.Activity.RESULT_CANCELED, Intent())
+            controller.resume()
+            compose.onNodeWithText("第 1 / 2 批").assertExists()
+            compose.onNodeWithTag("drag.menu.item.1").performClick()
+            compose.onNodeWithTag("drag.menu.duplicates").performClick()
+            controller.recreate()
+            compose.onNodeWithTag("drag.menu.item.0").assertIsOn()
+            compose.onNodeWithTag("drag.menu.item.1").assertIsOff()
+            assertNull(Shadows.shadowOf(controller.get()).nextStartedActivity)
+        }
+    }
+
+    @Test fun missingReceiverAfterFirstBatchKeepsOnlyUndeliveredItemsWhenReturningToSelection() {
+        val links = (1..66).map { magnet + it }
+        show(links).use { controller ->
+            compose.onNodeWithTag("drag.menu.execute").performClick()
+            compose.onNodeWithTag("drag.menu.item.0").performClick()
+            val shadow = Shadows.shadowOf(controller.get())
+            val first = shadow.nextStartedActivity
+            assertEquals(links.take(64), BridgeProvider.consume(context, first.getStringExtra("token")).getStringArrayList("links"))
+            controller.pause()
+            shadow.receiveResult(first, android.app.Activity.RESULT_OK, Intent())
+            controller.resume()
+            compose.onNodeWithText("第 2 / 2 批").assertExists()
+            Shadows.shadowOf(context.packageManager).removePackage(target)
+            io.github.yudigaga.taplusbridge.bridge.IceRuleRouting.invalidateInstalledTarget(target)
+            compose.onNodeWithTag("drag.menu.item.0").performClick()
+            compose.onNodeWithText("返回链接选择").performClick()
+            controller.recreate()
+            compose.onNodeWithText("1. 65").assertExists()
+            compose.onNodeWithText("2. 66").assertExists()
             compose.onNodeWithTag("drag.menu.cancel").performClick()
             assertNull(Shadows.shadowOf(controller.get()).nextStartedActivity)
+        }
+    }
+
+    @Test fun unmatchedEd2kSelectionOnlyOpensRuleToolsAfterExplicitChoice() {
+        context.getSharedPreferences(RuleRepository.PREFS, 0).edit().clear().commit()
+        val links = listOf(ed2k, ed2k.replace("Item", "Another"))
+        show(links).use { controller ->
+            compose.onNodeWithTag("drag.menu.execute").performClick()
+            val shadow = Shadows.shadowOf(controller.get())
+            assertNull(shadow.nextStartedActivity)
+            compose.onNodeWithText("新建 ed2k 规则").performClick()
+            val tools = shadow.nextStartedActivity
+            assertEquals(LinkToolsActivity::class.java.name, tools.component?.className)
+            assertEquals(setOf("token"), tools.extras?.keySet())
+            assertEquals(listOf(ed2k), LinkChoiceRequests.consume(context, tools.getStringExtra("token")).getStringArrayList("links"))
+            assertNull(shadow.nextStartedActivity)
         }
     }
 

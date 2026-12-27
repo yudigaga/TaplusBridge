@@ -81,7 +81,8 @@ public final class BridgeProvider extends ContentProvider {
                 && !"recognition_channels".equals(method) && !"result_window_settings".equals(method)
                 && !"translation_prepare".equals(method)
                 && !"action_target".equals(method)
-                && !"link_choice_prepare".equals(method)
+                && !"link_choice_prepare".equals(method) && !"link_tools_prepare".equals(method)
+                && !"scene_image".equals(method)
                 && !"drag_take".equals(method) && !"drag_complete".equals(method) && !"drag_import".equals(method))) return Bundle.EMPTY;
         int uid = Binder.getCallingUid();
         if (uid / 100000 != Process.myUid() / 100000) return Bundle.EMPTY;
@@ -91,6 +92,11 @@ public final class BridgeProvider extends ContentProvider {
         try {
             PackageInfo host = context.getPackageManager().getPackageInfo(BridgeContract.HOST_PACKAGE, 0);
             if (!HostPolicy.supportedVersion(host.versionName, host.getLongVersionCode())) return declined("unsupported_host");
+            if ("scene_image".equals(method)) {
+                if (uid / 100000 != 0 || host.applicationInfo == null || host.applicationInfo.uid != uid
+                        || arg != null || extras == null) return Bundle.EMPTY;
+                return io.github.yudigaga.taplusbridge.imaging.HostImageActivity.prepare(context, extras);
+            }
             if ("result_window_settings".equals(method)) {
                 if (arg != null || extras == null || !extras.isEmpty()) return Bundle.EMPTY;
                 ConfigStore config = new ConfigStore(context);
@@ -109,16 +115,22 @@ public final class BridgeProvider extends ContentProvider {
                                 || !HostPolicy.validPackage(source))) return Bundle.EMPTY;
                 return ActionTargets.presentation(context, kind, extras.getString("source"));
             }
-            if ("link_choice_prepare".equals(method)) {
+            if ("link_choice_prepare".equals(method) || "link_tools_prepare".equals(method)) {
+                boolean scene = "link_tools_prepare".equals(method) && extras != null && extras.containsKey("evidence");
                 if (extras == null || !(extras.get("links") instanceof List<?> raw)
-                        || raw.isEmpty() || raw.size() > io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.MAX_LINKS
+                        || (!scene && raw.isEmpty()) || raw.size() > io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.MAX_LINKS
                         || !(extras.get("clipboard") instanceof Boolean clipboard)
                         || extras.containsKey("source") && extras.get("source") != null && !(extras.get("source") instanceof String)
-                        || !java.util.Set.of("links", "source", "clipboard").containsAll(extras.keySet())) return Bundle.EMPTY;
+                        || !(scene ? java.util.Set.of("links", "source", "clipboard","evidence")
+                            : java.util.Set.of("links","source","clipboard")).containsAll(extras.keySet())) return Bundle.EMPTY;
                 List<String> links = new ArrayList<>();
                 for (Object value : raw) { if (!(value instanceof String link)) return Bundle.EMPTY; links.add(link); }
-                Intent direct = io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.prepare(context, links, extras.getString("source"), clipboard);
+                Intent direct = scene ? io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.prepareScene(
+                        context, links, extras.getString("source"), clipboard, extras.getBundle("evidence"))
+                        : io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.prepare(context, links, extras.getString("source"), clipboard);
                 if (direct == null) return Bundle.EMPTY;
+                if ("link_tools_prepare".equals(method))
+                    direct.setClass(context, io.github.yudigaga.taplusbridge.links.LinkToolsActivity.class);
                 Bundle response = new Bundle(); response.putParcelable("direct", direct); return response;
             }
             if ("translation_prepare".equals(method)) {
@@ -283,7 +295,7 @@ public final class BridgeProvider extends ContentProvider {
             return declined("invalid_request");
         java.util.Set<String> known = new java.util.HashSet<>();
         if (query.containsKey("known_targets")) {
-            if (!(query.get("known_targets") instanceof List<?> names) || names.size() > BatchLinks.MAX_LINKS) return declined("invalid_request");
+            if (!(query.get("known_targets") instanceof List<?> names) || names.size() > io.github.yudigaga.taplusbridge.recognition.LinkExtractor.MAX_RESULTS) return declined("invalid_request");
             for (Object name : names) {
                 if (!(name instanceof String target) || !HostPolicy.validTarget(target)) return declined("invalid_request");
                 known.add(target);
@@ -297,6 +309,7 @@ public final class BridgeProvider extends ContentProvider {
         boolean enabled = config.enabled(), nativeLinks = config.nativeEnabled(), handoff = config.cloudLinkHandoffEnabled();
         var rules = new RuleRepository(context).effectiveRules();
         var cleanup = config.queryCleanup();
+        var browsers = new ActionTargets.BrowserBatch(context, cleanup);
         ArrayList<Bundle> results = new ArrayList<>();
         Bundle targets = new Bundle();
         for (Object item : links) {
@@ -306,7 +319,7 @@ public final class BridgeProvider extends ContentProvider {
             String name;
             if (decision.plan() != null) name = decision.plan().targetPackage();
             else {
-                Bundle browser = ActionTargets.browserFallback(context, BridgeContract.RESOLVE_BATCH, request, decision.reason());
+                Bundle browser = ActionTargets.browserFallback(context, BridgeContract.RESOLVE_BATCH, request, decision.reason(), browsers);
                 if (browser == null) { results.add(declined(decision.reason())); continue; }
                 Intent direct = browser.getParcelable("direct");
                 if (direct == null) { results.add(declined("browser_unavailable")); continue; }

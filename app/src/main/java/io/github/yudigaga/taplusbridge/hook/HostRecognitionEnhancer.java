@@ -13,6 +13,9 @@ import android.view.View;
 import android.widget.TextView;
 import io.github.yudigaga.taplusbridge.bridge.BridgeContract;
 import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
+import io.github.yudigaga.taplusbridge.recognition.SceneCandidates;
+import io.github.yudigaga.taplusbridge.recognition.SceneCandidates.Origin;
+import io.github.yudigaga.taplusbridge.recognition.SceneEntities;
 import io.github.yudigaga.taplusbridge.recognition.RouteLink;
 import io.github.yudigaga.taplusbridge.runtime.BridgeTransport;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
@@ -48,9 +51,21 @@ public final class HostRecognitionEnhancer {
     private final Set<String> probeLinks = new LinkedHashSet<>();
     private List<String> structuredPreview = List.of();
     private static final Map<Object, LinkCard> LINK_CARDS = Collections.synchronizedMap(new WeakHashMap<>());
+    // Clipboard and long-press models are bound by the same host hook. A second bind must read the new choice.
+    private static final Map<Object, CachedPreview> FIRST_BROWSER_BINDS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Set<Object> OWNED_LINK_CARDS = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private final Set<Object> ownedCards = Collections.newSetFromMap(new WeakHashMap<>());
-    public record LinkCard(List<String> links, String source, boolean clipboard) { }
+    private final SceneCandidates evidence = new SceneCandidates();
+    private boolean directHit;
+    private String sceneText = "", sceneOcr = "";
+    private HostPicture picture;
+    private List<String> codeUrls = List.of();
+    public record LinkCard(List<String> links, String source, boolean clipboard, boolean tools,
+                           Bundle evidence, HostPicture picture, String identity) {
+        LinkCard(List<String> links, String source, boolean clipboard, boolean tools) {
+            this(links,source,clipboard,tools,null,null,null);
+        }
+    }
 
     public static LinkCard linkCard(Object model) { return LINK_CARDS.get(model); }
     public static boolean isOwnedLinkCard(Object model) { return OWNED_LINK_CARDS.contains(model); }
@@ -59,6 +74,7 @@ public final class HostRecognitionEnhancer {
     }
     private record PreviewKey(boolean local, boolean clipboard, String source, String url, String candidate) { }
     private final Map<PreviewKey, CachedPreview> previews = new LinkedHashMap<>();
+    private String previewIdentity;
     private final Map<Object, Drawable> boundIcons = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Object, String> boundTargets = Collections.synchronizedMap(new WeakHashMap<>());
     private final Set<String> reported = new LinkedHashSet<>();
@@ -138,15 +154,30 @@ public final class HostRecognitionEnhancer {
         intent = stringField(model, "intent");
     }
 
+    synchronized void previewPolicy(String identity) {
+        if (identity == null || identity.isBlank() || !identity.equals(previewIdentity)) {
+            invalidatePreviews();
+            previewIdentity = identity;
+        }
+    }
+
+    synchronized void invalidatePreviews() {
+        synchronized (previews) { previews.clear(); }
+        for (Object card : ownedCards) FIRST_BROWSER_BINDS.remove(card);
+        boundIcons.clear();
+        boundTargets.clear();
+    }
+
     public synchronized void clear() {
+        invalidatePreviews();
+        previewIdentity = null;
         for (Object card : ownedCards) LINK_CARDS.remove(card);
         ownedCards.clear();
         links.clear();
         probeLinks.clear();
         structuredPreview = List.of();
-        synchronized (previews) { previews.clear(); }
-        boundIcons.clear();
-        boundTargets.clear();
+        evidence.clear();
+        directHit=false; sceneText=sceneOcr=""; picture=null; codeUrls=List.of();
         pickStartedNanos = 0;
         synchronized (reported) {
             reported.clear();
@@ -158,17 +189,46 @@ public final class HostRecognitionEnhancer {
 
     public synchronized void beginPick() { pickStartedNanos = System.nanoTime(); }
 
-    /** Adds links without retaining the recognized text, message XML, or complete view metadata. */
+    /** Only the explicit current selection can provide context for a tools request. */
     public synchronized void captureText(String text) {
         captureText(text, "native");
     }
 
     public synchronized void captureText(String text, String channel) {
         if (channel == null || !Set.of("native", "assist", "ocr", "server", "clipboard", "probe").contains(channel)) return;
-        captureLinks(LinkExtractor.extract(text), channel, text == null ? 0 : text.length());
+        if ("clipboard".equals(channel)) selectedText(text);
+        if ("ocr".equals(channel) && text!=null && text.length()<=LinkExtractor.MAX_INPUT_LENGTH)
+            sceneOcr=text;
+        List<String> found = "ocr".equals(channel)
+                ? io.github.yudigaga.taplusbridge.recognition.OcrLinks.read(text,false).literal()
+                : LinkExtractor.extract(text);
+        captureLinks(found, channel, text == null ? 0 : text.length());
+    }
+
+    synchronized void selectedText(String value) {
+        sceneText = SceneEntities.mayContain(value) && value.indexOf(0)<0 && !value.stripLeading().startsWith("<")
+                ? value : "";
+    }
+    synchronized void picture(HostPicture frame) { picture=frame; codeUrls=List.of(); }
+    synchronized Bitmap ocrRegion(Bitmap bitmap) { return picture==null ? bitmap : picture.ocrRegion(bitmap); }
+    synchronized boolean scanned(HostPicture frame,List<String> urls) {
+        if (frame==null || frame!=picture || !frame.usable()) return false;
+        codeUrls=List.copyOf(urls);
+        return !urls.isEmpty();
+    }
+    synchronized boolean hasSceneContent() {
+        return hasPreviewLinks() || !sceneText.isEmpty() || !sceneOcr.isBlank() || picture!=null && picture.usable();
     }
 
     private void captureLinks(List<String> found, String channel, int inputLength) {
+        if (!found.isEmpty()) evidence.addAll(found, switch(channel) {
+            case "assist" -> Origin.ASSIST;
+            case "clipboard" -> Origin.CLIPBOARD;
+            case "probe" -> Origin.PROBE;
+            case "server" -> Origin.SERVER;
+            case "ocr" -> Origin.OCR;
+            default -> Origin.NATIVE;
+        });
         int previousSize = links.size();
         for (String url : found) {
             if (links.size() >= LinkExtractor.MAX_RESULTS) break;
@@ -192,7 +252,11 @@ public final class HostRecognitionEnhancer {
 
     public synchronized List<String> capturedLinks() { return new ArrayList<>(links); }
 
-    synchronized void replaceStructuredPreview(List<String> urls) { structuredPreview = List.copyOf(urls); }
+    synchronized void replaceStructuredPreview(List<String> urls) { replaceStructuredPreview(urls,false); }
+    synchronized void replaceStructuredPreview(List<String> urls, boolean direct) {
+        structuredPreview = List.copyOf(urls);
+        directHit=direct && !urls.isEmpty();
+    }
 
     synchronized boolean hasPreviewLinks() { return !structuredPreview.isEmpty() || !links.isEmpty(); }
     public synchronized int previewCount() { return structuredPreview.isEmpty() ? links.size() : structuredPreview.size(); }
@@ -479,7 +543,9 @@ public final class HostRecognitionEnhancer {
                 if (selected.size() > 1) title.set(model, groupTitle(selected, resolved.label()));
                 synchronized (this) { ownedCards.add(model); }
                 OWNED_LINK_CARDS.add(model);
-                LINK_CARDS.put(model, new LinkCard(selected, source, clipboard));
+                LINK_CARDS.put(model, new LinkCard(selected, source, clipboard, false));
+                if (pending.size() > 1 && resolved.browserFallback())
+                    FIRST_BROWSER_BINDS.put(model, new CachedPreview(System.nanoTime(), resolved));
                 result.add(model);
             } catch (ReflectiveOperationException ignored) { }
         }
@@ -488,6 +554,49 @@ public final class HostRecognitionEnhancer {
             result.add(original);
         }
         return result;
+    }
+
+    synchronized void appendTools(ArrayList<Object> cards, String source, boolean clipboard) {
+        if (!hasSceneContent()) return;
+        for (Object card : cards) {
+            LinkCard entry = linkCard(card);
+            if (entry != null && entry.tools()) return;
+        }
+        if (picture!=null && picture.usable() && !clipboard && HostPolicy.validTarget(source)) {
+            String caption = codeUrls.isEmpty() ? "框选识别" : "框选识别 · 发现图码";
+            addToolCard(cards,caption,new LinkCard(List.of(),source,false,true,null,picture,previewIdentity));
+        }
+        SceneCandidates ranked=new SceneCandidates();
+        for (int i=0;i<structuredPreview.size();i++)
+            ranked.add(structuredPreview.get(i),i==0 && directHit ? Origin.TOUCH : Origin.CARD);
+        for (SceneCandidates.Candidate candidate:evidence.ordered())
+            for (Origin origin:candidate.origins()) ranked.add(candidate.url(),origin);
+        for (String address:links) if (!evidence.contains(address)) ranked.add(address,Origin.NATIVE);
+        ranked.addAll(codeUrls, Origin.QR);
+        List<String> urls=ranked.urls();
+        if (urls.isEmpty() && sceneText.isEmpty() && sceneOcr.isBlank()) return;
+        Bundle body=new Bundle();
+        body.putIntArray("origins", ranked.masks());
+        if (!sceneText.isEmpty()) body.putString("scene_text",sceneText);
+        if (!sceneOcr.isBlank() && sceneOcr.indexOf(0)<0 && sceneText.length()+sceneOcr.length()<=LinkExtractor.MAX_INPUT_LENGTH)
+            body.putString("scene_ocr",sceneOcr);
+        addToolCard(cards,urls.isEmpty() ? "内容识别" : "链接工具",
+                new LinkCard(urls,source,clipboard,true,body,null,previewIdentity));
+    }
+
+    private void addToolCard(ArrayList<Object> cards,String caption, LinkCard entry) {
+        try {
+            Object model = modelConstructor.newInstance();
+            title.set(model, caption);
+            category.set(model, "URL");
+            packageName.set(model, BridgeContract.APP_PACKAGE);
+            ownedCards.add(model);
+            OWNED_LINK_CARDS.add(model);
+            LINK_CARDS.put(model, entry);
+            cards.add(model);
+        } catch (ReflectiveOperationException failure) {
+            diagnostic("bind_recommend", "failed", null, 0, 0, failure.getClass(), null);
+        }
     }
 
     private static String groupTitle(List<String> selected, String label) {
@@ -543,7 +652,19 @@ public final class HostRecognitionEnhancer {
             return;
         }
         LinkCard selected = linkCard(info);
-        Preview resolved = selected == null ? resolve(view.getContext(), read(detailUrl, info), candidate, source)
+        if (selected != null && selected.tools()) {
+            String name=read(title,info);
+            applyCard(card, new Preview(BridgeContract.APP_PACKAGE,name,null,false));
+            Object caption = value(card, "mRecommendTitle"), summary = value(card, "mRecommendAbstract");
+            if (caption instanceof TextView label) label.setText(selected.links().size()<=1
+                    ? name : name+" · " + selected.links().size() + " 条");
+            if (summary instanceof TextView label) label.setText(selected.picture()!=null ? "文字、二维码和条形码"
+                    : selected.links().isEmpty() ? "查看内容和可用操作" : "查看来源、复制、分享或添加规则");
+            return;
+        }
+        CachedPreview first = selected == null ? null : FIRST_BROWSER_BINDS.remove(info);
+        Preview resolved = first != null && first.fresh(System.nanoTime()) ? first.preview()
+                : selected == null ? resolve(view.getContext(), read(detailUrl, info), candidate, source)
                 : resolve(view.getContext(), selected.links().get(0), null, selected.source(), true, selected.clipboard());
         if (resolved != null) applyCard(card, resolved);
         if (resolved != null && selected != null && selected.links().size() > 1) {
@@ -694,7 +815,7 @@ public final class HostRecognitionEnhancer {
     private Preview cachedPreview(PreviewKey key, long now) {
         synchronized (previews) {
             CachedPreview cached = previews.get(key);
-            return cached != null && now >= cached.at() && now - cached.at() < PREVIEW_TTL_NANOS ? cached.preview() : null;
+            return cached != null && cached.fresh(now) ? cached.preview() : null;
         }
     }
 
@@ -822,5 +943,7 @@ public final class HostRecognitionEnhancer {
     }
 
     private record Preview(String target, String label, Bitmap icon, boolean browserFallback) { }
-    private record CachedPreview(long at, Preview preview) { }
+    private record CachedPreview(long at, Preview preview) {
+        boolean fresh(long now) { return now >= at && now - at < PREVIEW_TTL_NANOS; }
+    }
 }

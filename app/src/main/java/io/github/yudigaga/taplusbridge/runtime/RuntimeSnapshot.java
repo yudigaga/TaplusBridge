@@ -50,6 +50,7 @@ public final class RuntimeSnapshot {
         Boolean ocr = appPolicies.get(source).ocr();
         return ocr == null ? channels : channels.with(RecognitionChannels.Channel.OCR,ocr);
     }
+    public DragSettings dragFor(String source) { return appPolicies.dragFor(source,sourceScope,drag); }
     public int recognitionDelayFor(String source) {
         return appPolicies.recognitionDelayFor(source,sourceScope,drag.recognitionDelayMillis);
     }

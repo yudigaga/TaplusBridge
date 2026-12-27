@@ -12,6 +12,7 @@ import io.github.yudigaga.taplusbridge.R;
 import io.github.yudigaga.taplusbridge.browser.BrowserApps;
 import io.github.yudigaga.taplusbridge.browser.BrowserStore;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
+import io.github.yudigaga.taplusbridge.config.QueryCleanup;
 import io.github.yudigaga.taplusbridge.recognition.RouteLink;
 import io.github.yudigaga.taplusbridge.translation.TranslationApps;
 import io.github.yudigaga.taplusbridge.translation.TranslationSettings;
@@ -61,15 +62,26 @@ final class ActionTargets {
             } else {
                 result.putString("target", BridgeContract.APP_PACKAGE);
                 result.putString("title", context.getString(R.string.app_name));
-                result.putParcelable("icon", bitmap(context.getDrawable(R.drawable.ic_portal)));
+                result.putParcelable("icon", bitmap(androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_portal)));
             }
         } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException unavailable) { return result; }
         result.putBoolean("available", true);
         return result;
     }
 
+    record BrowserBatch(BrowserApps apps, QueryCleanup cleanup, String target) {
+        BrowserBatch(Context context, QueryCleanup cleanup) {
+            this(new BrowserApps(context), cleanup, new BrowserStore(context).selectedPackage());
+        }
+    }
+
     /** Only ordinary, unmatched web actions reach this direct path; it never issues a launch ticket. */
     static Bundle browserFallback(Context context, String method, Bundle request, String reason) {
+        if (!"no_match".equals(reason) || request == null) return null;
+        return browserFallback(context, method, request, reason, new BrowserBatch(context, new ConfigStore(context).queryCleanup()));
+    }
+
+    static Bundle browserFallback(Context context, String method, Bundle request, String reason, BrowserBatch batch) {
         if (!"no_match".equals(reason) || request == null) return null;
         String url = request.getString("url");
         @SuppressWarnings("deprecation") Intent original = request.getParcelable("original");
@@ -78,12 +90,11 @@ final class ActionTargets {
             url = "mibrowser".equals(data.getScheme()) ? data.getQueryParameter("web_url") : data.toString();
         }
         if (!RouteLink.validHttp(url)) return null;
-        if (!request.getBoolean(LaunchPlanner.KEEP_ORIGINAL)) url = new ConfigStore(context).queryCleanup().clean(url);
+        if (!request.getBoolean(LaunchPlanner.KEEP_ORIGINAL)) url = batch.cleanup().clean(url);
         @SuppressWarnings("deprecation") Intent candidate = request.getParcelable("candidate");
-        if (!browserCandidate(context, candidate)) return null;
-        String target = new BrowserStore(context).selectedPackage();
-        if (target.isEmpty()) return null;
-        Intent direct = BrowserApps.viewIntent(context, url, target);
+        String target = batch.target();
+        if (target.isEmpty() || !browserCandidate(batch.apps(), candidate)) return null;
+        Intent direct = batch.apps().viewIntent(url, target);
         Bundle result = new Bundle();
         if (direct == null) { result.putString("reason", "browser_unavailable"); return result; }
         direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
@@ -96,13 +107,13 @@ final class ActionTargets {
         return result;
     }
 
-    private static boolean browserCandidate(Context context, Intent candidate) {
+    private static boolean browserCandidate(BrowserApps apps, Intent candidate) {
         if (candidate == null) return true;
         if (!Intent.ACTION_VIEW.equals(candidate.getAction()) || candidate.getSelector() != null
                 || candidate.getClipData() != null || !RouteLink.validHttp(candidate.getDataString())) return false;
         String target = candidate.getComponent() == null ? candidate.getPackage() : candidate.getComponent().getPackageName();
         // An explicit native app that accepts its own website remains the host's original action.
-        return target == null || BrowserApps.viewIntent(context, candidate.getDataString(), target) != null;
+        return target == null || apps.viewIntent(candidate.getDataString(), target) != null;
     }
 
     private static void addPackage(Context context, Bundle result, String target)

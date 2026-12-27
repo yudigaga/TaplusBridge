@@ -41,6 +41,49 @@ import org.robolectric.shadows.ShadowToast
 @Config(sdk = [28], qualifiers = "w390dp-h844dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DragChoiceActivityAndroidTest {
+    @Test fun copyOriginalKeepsWrapperAndTrackingWithoutPageTitle() {
+        val link = "https://link.zhihu.com/?target=https%3A%2F%2Farticle.example%2Fp&utm_source=feed"
+        val activity = show(result("copy_original", "页面标题", "", listOf(link)))
+        assertEquals(link, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        assertNull(Shadows.shadowOf(activity).nextStartedActivity)
+    }
+
+    @Test fun copyCleanWaitsForMultiSelectionAndNeverCopiesUnselectedText() {
+        val link = "https://article.example/p?utm_source=feed&a=1"
+        show(result("copy_clean", "页面标题", "", listOf(link, "https://second.example/")))
+        assertNull(clipboard.primaryClip)
+        compose.onNodeWithTag("drag.menu.item.1").performClick()
+        compose.onNodeWithTag("drag.menu.execute").performClick()
+        assertEquals("https://article.example/p?a=1", clipboard.primaryClip!!.getItemAt(0).text.toString())
+    }
+
+    @Test fun shareCleanSendsOnlyTheCleanLink() {
+        val link = "https://article.example/p?utm_source=feed&a=1"
+        val activity = show(result("share_clean", "页面标题", "", listOf(link)))
+        val chooser = Shadows.shadowOf(activity).nextStartedActivity
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        @Suppress("DEPRECATION") val send = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_SEND, send.action)
+        assertEquals("text/plain", send.type)
+        assertEquals("https://article.example/p?a=1", send.getStringExtra(Intent.EXTRA_TEXT))
+        assertFalse(send.hasExtra(Intent.EXTRA_STREAM))
+        assertNull(send.clipData?.getItemAt(0)?.uri)
+        assertNull(clipboard.primaryClip)
+    }
+
+    @Test fun openOtherPresentsUnpinnedBrowsableIntent() {
+        val link = "https://article.example/p?a=1"
+        val activity = show(result("open_other", "", "", listOf(link)))
+        val chooser = Shadows.shadowOf(activity).nextStartedActivity
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        @Suppress("DEPRECATION") val view = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+        assertEquals(Intent.ACTION_VIEW, view.action)
+        assertTrue(view.hasCategory(Intent.CATEGORY_BROWSABLE))
+        assertNull(view.component)
+        assertNull(view.`package`)
+        assertEquals(link, view.dataString)
+    }
+
     private val magnetOne = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=First"
     private val magnetTwo = "magnet:?xt=urn:btih:1123456789abcdef0123456789abcdef01234567&dn=Second"
 
@@ -200,6 +243,96 @@ class DragChoiceActivityAndroidTest {
         assertNull(Shadows.shadowOf(activity).nextStartedActivity)
         assertNull(clipboard.primaryClip)
         assertTrue(activity.isFinishing)
+    }
+
+    @Test fun draggedDownloadsKeepTheirSelectionAndOnlyStartOneBatchPerConfirmation() {
+        val target = "com.ylmf.androidclient"
+        installTarget(target)
+        RuleRepository(context).saveManualRule(-1, "*", "magnet:", target, "none", "")
+        val links = (0 until 105).map { "$magnetOne&dn=Item$it" }
+        val chosen = links.drop(1)
+        val batches = chosen.chunked(64)
+        for (batch in batches) {
+            val request = Bundle().apply {
+                putStringArrayList("links", ArrayList(batch))
+                putString("source", "com.example.source")
+            }
+            addViewHandler(LaunchPlanner.plan(context, request)!!.target(), target)
+        }
+        show(result("rules", "", "", links))
+        compose.onNodeWithTag("drag.menu.item.0").performClick()
+        val lifecycle = controller!!
+        lifecycle.recreate()
+        compose.onNodeWithTag("drag.menu.item.0").assertIsOff()
+        compose.onNodeWithTag("drag.menu.execute").performClick()
+        compose.onNodeWithText("第 1 / 2 批").assertExists()
+        assertNull(Shadows.shadowOf(lifecycle.get()).nextStartedActivity)
+        compose.onNodeWithTag("drag.menu.item.0").performClick()
+        val first = Shadows.shadowOf(lifecycle.get())
+        assertEquals(batches.first().joinToString("\n"), first.nextStartedActivity.dataString)
+        assertNull(first.nextStartedActivity)
+        lifecycle.pause().stop().restart().start().resume().visible()
+        assertFalse(lifecycle.get().isFinishing)
+        lifecycle.recreate()
+        compose.onNodeWithText("第 2 / 2 批").assertExists()
+        val second = Shadows.shadowOf(lifecycle.get())
+        assertNull(second.nextStartedActivity)
+        compose.onNodeWithTag("drag.menu.item.0").performClick()
+        assertEquals(batches.last().joinToString("\n"), second.nextStartedActivity.dataString)
+        assertNull(second.nextStartedActivity)
+        assertNull(clipboard.primaryClip)
+        assertTrue(lifecycle.get().isFinishing)
+    }
+
+    private fun returnFromFirstBatch(count: Int): List<String> {
+        val target = "com.ylmf.androidclient"
+        installTarget(target)
+        RuleRepository(context).saveManualRule(-1, "*", "magnet:", target, "none", "")
+        val links = (0 until count).map { "$magnetOne&dn=Item$it" }
+        for (batch in links.chunked(64)) {
+            val request = Bundle().apply {
+                putStringArrayList("links", ArrayList(batch))
+                putString("source", "com.example.source")
+            }
+            addViewHandler(LaunchPlanner.plan(context, request)!!.target(), target)
+        }
+        val activity = show(result("rules", "", "", links))
+        compose.onNodeWithTag("drag.menu.execute").performClick()
+        compose.onNodeWithTag("drag.menu.item.0").performClick()
+        assertEquals(links.take(64).joinToString("\n"), Shadows.shadowOf(activity).nextStartedActivity.dataString)
+        controller!!.pause().stop().restart().start().resume().visible()
+        compose.onNodeWithText("第 2 / 2 批").assertExists()
+        return links.drop(64)
+    }
+
+    @Test fun changedRuleReselectsOnlyUnsentDownloadsAcrossRecreation() {
+        val remaining = returnFromFirstBatch(66)
+        val rules = RuleRepository(context)
+        installTarget("com.example.changed")
+        rules.saveManualRule(0, "*", "magnet:", "com.example.changed", "none", "")
+        compose.onNodeWithTag("drag.menu.item.0").performClick()
+        compose.onNodeWithText("重新选择链接").performClick()
+        assertNull(Shadows.shadowOf(controller!!.get()).nextStartedActivity)
+        controller!!.recreate()
+        compose.onNodeWithTag("drag.menu.item.0").assertIsOn()
+        compose.onNodeWithTag("drag.menu.item.1").assertIsOn()
+        rules.saveManualRule(0, "*", "magnet:", "com.ylmf.androidclient", "none", "")
+        compose.onNodeWithTag("drag.menu.execute").performClick()
+        val shadow = Shadows.shadowOf(controller!!.get())
+        assertEquals(remaining.joinToString("\n"), shadow.nextStartedActivity.dataString)
+        assertNull(shadow.nextStartedActivity)
+        assertNull(clipboard.primaryClip)
+    }
+
+    @Test fun deletedRuleAllowsExplicitCopyOfOnlyTheSingleUnsentDownload() {
+        val remaining = returnFromFirstBatch(65)
+        RuleRepository(context).replaceManualRules(emptyList())
+        compose.onNodeWithTag("drag.menu.item.0").performClick()
+        assertNull(clipboard.primaryClip)
+        compose.onNodeWithText("复制已选链接").performClick()
+        assertEquals(remaining.single(), clipboard.primaryClip!!.getItemAt(0).text.toString())
+        assertNull(Shadows.shadowOf(controller!!.get()).nextStartedActivity)
+        assertTrue(controller!!.get().isFinishing)
     }
 
     @Test fun batchDispatchNeedsOnlyTheReceiverAndDoesNotProbeOrOpenTheApplicationLauncher() {

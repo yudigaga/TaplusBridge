@@ -16,12 +16,13 @@ public final class SelectionCleanup {
     private static final int DIGEST_BYTES = 32;
     private final Set<ByteBuffer> custom = new HashSet<>();
 
-    // Presence enables presets. Only custom pairs occupy space in the payload.
+    // Empty parameter names are reserved for domain exceptions, which never include a name.
     public static void writeTo(Bundle result, QueryCleanup cleanup) {
         if (!cleanup.enabled()) return;
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         MessageDigest digest = sha256();
         cleanup.forEachCustomRule((host, name) -> out.write(pair(digest, host, name), 0, DIGEST_BYTES));
+        cleanup.forEachException(host -> out.write(pair(digest, host, ""), 0, DIGEST_BYTES));
         result.putByteArray(KEY, out.toByteArray());
     }
 
@@ -37,7 +38,8 @@ public final class SelectionCleanup {
         QueryCleanup defaults = QueryCleanup.defaults();
         if (custom.isEmpty()) return defaults.clean(url);
         MessageDigest digest = sha256();
-        return defaults.clean(url, (host, name) -> custom.contains(ByteBuffer.wrap(pair(digest, host, name))));
+        return defaults.clean(url, (host, name) -> !name.isEmpty() && custom.contains(ByteBuffer.wrap(pair(digest, host, name))),
+                host -> custom.contains(ByteBuffer.wrap(pair(digest, host, ""))));
     }
 
     private static byte[] pair(MessageDigest digest, String host, String name) {

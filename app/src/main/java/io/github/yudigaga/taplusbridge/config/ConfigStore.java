@@ -97,6 +97,9 @@ public final class ConfigStore {
         }
         context.sendBroadcast(new Intent(SOURCE_SCOPE_CHANGED).setPackage(HostPolicy.HOST_PACKAGE));
     }
+    public DragSettings getDragSettings(String source) {
+        return readCommitted(() -> appPolicies().dragFor(source, sourceScope(), getDragSettings()));
+    }
     public DragSettings getDragSettings() {
         return readCommitted(() -> {
             try {

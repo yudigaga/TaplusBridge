@@ -74,7 +74,7 @@ public final class TransitActivity extends Activity {
                     target = getPackageManager().getLaunchIntentForPackage(fresh.targetPackage());
                     if (target == null) throw new IllegalStateException("目标应用没有桌面入口");
                 }
-                startActivity(target); finish(); return;
+                startActivity(target); setResult(RESULT_OK); finish(); return;
             } catch (Exception e) {
                 job.ready = false; job.failed = true;
                 job.message = e instanceof IllegalStateException && e.getMessage() != null

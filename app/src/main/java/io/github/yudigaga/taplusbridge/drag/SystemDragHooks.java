@@ -114,8 +114,6 @@ public final class SystemDragHooks {
             if (!config.enabled || !config.drag.enabled) { reject("config_disabled"); return; }
             if (config.user != 0) { reject("non_main_user"); return; }
             if (config.build != BuildConfig.VERSION_CODE) { reject("build_mismatch"); return; }
-            if (io.github.yudigaga.taplusbridge.config.DragSettings.DIRECTIONS.stream()
-                    .allMatch(direction -> "none".equals(config.drag.action(direction)))) { reject("no_actions"); return; }
             Object manager = service.get(controller);
             if (manager == null) { reject("no_service"); return; }
             Context system = (Context) context.get(manager);
@@ -131,6 +129,9 @@ public final class SystemDragHooks {
                     || power == null || !power.isInteractive()) { reject("locked"); return; }
             String source = uniqueSource(system.getPackageManager().getPackagesForUid(uid));
             if (source == null || !config.sourceScope.allows(source)) { reject("source_not_allowed"); return; }
+            var directions = config.dragFor(source);
+            if (io.github.yudigaga.taplusbridge.config.DragSettings.DIRECTIONS.stream()
+                    .allMatch(direction -> "none".equals(directions.action(direction)))) { reject("no_actions"); return; }
             ApplicationInfo info = system.getPackageManager().getApplicationInfo(source, 0);
             if (info.uid != uid) { reject("source_changed"); return; }
             if (!fresh(began, SystemClock.elapsedRealtime())) { reject("start_expired"); return; }

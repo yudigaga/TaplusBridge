@@ -2,12 +2,15 @@ package io.github.yudigaga.taplusbridge.probe;
 
 import android.app.assist.AssistStructure;
 import android.graphics.Matrix;
+import android.os.Bundle;
+import android.os.ResultReceiver;
 import android.text.Spanned;
 import android.text.InputType;
 import android.text.style.URLSpan;
 import android.util.Pair;
 import android.view.View;
 import android.view.ViewStructure;
+import io.github.yudigaga.taplusbridge.selection.SourceTouch;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -26,7 +29,8 @@ public final class AssistContentExtractor {
         EmptyReason(String code) { this.code = code; }
     }
 
-    record Extraction(SystemAssistContent.Result result, EmptyReason emptyReason) {
+    record Extraction(SystemAssistContent.Result result, EmptyReason emptyReason, ResultReceiver point) {
+        Extraction(SystemAssistContent.Result result, EmptyReason emptyReason) { this(result, emptyReason, null); }
         Extraction(SystemAssistContent.Result result) { this(result, null); }
     }
 
@@ -52,6 +56,8 @@ public final class AssistContentExtractor {
         default Translation translation() { return Translation.NONE; }
         default boolean assistBlocked() { return blocked(); }
         default boolean editable() { return false; }
+        default boolean clickable() { return false; }
+        default ResultReceiver point() { return null; }
         default CharSequence description() { return null; }
     }
 
@@ -89,10 +95,12 @@ public final class AssistContentExtractor {
         search.visit(selected.root, selected.left, selected.top, selectedBounds, 0, List.of());
         if (search.privateHit) return empty(EmptyReason.NO_USABLE_SELECTION);
         if (search.translatedHit) {
-            SystemAssistContent.Result link = windows.size() == 1
+            Extraction link = windows.size() == 1
                     ? search.directTranslatedLink(selected, selectedBounds) : null;
-            return link == null ? empty(EmptyReason.NO_USABLE_SELECTION) : new Extraction(link);
+            return link == null ? empty(EmptyReason.NO_USABLE_SELECTION) : link;
         }
+        if (search.point != null) return new Extraction(search.best == null
+                ? SystemAssistContent.Result.EMPTY : search.best.content, null, search.point);
         if (search.best != null) return new Extraction(search.best.content);
         if (search.container != null) {
             Accumulator contents = new Accumulator();
@@ -133,6 +141,7 @@ public final class AssistContentExtractor {
         int remaining = MAX_NODES;
         int childReads;
         boolean privateHit, translatedHit;
+        ResultReceiver point;
         Candidate best, container;
         Search(float x, float y, Bounds window) { this.x = x; this.y = y; this.window = window; }
 
@@ -151,6 +160,27 @@ public final class AssistContentExtractor {
             if (bounds.area() <= 0 || !bounds.contains(x, y) || !node.visible()) return false;
             if (privateNode(node)) { privateHit = true; return true; }
             int children = Math.max(0, Math.min(MAX_NODES, node.children()));
+            ResultReceiver offered = node.point();
+            if (offered != null) {
+                point = offered;
+                best = null;
+                enclosingHrefs = List.of();
+            }
+            if (webViewport(node)) {
+                // The browser container can describe the whole page. Only its hit test or the hit child is relevant.
+                best = null;
+                long webX = originX + node.left() - node.scrollX(), webY = originY + node.top() - node.scrollY();
+                for (int i = children - 1; i >= 0 && remaining > 0; i--) {
+                    childReads++;
+                    if (visit(node.child(i), webX, webY, bounds, depth + 1, List.of())) break;
+                }
+                return true;
+            }
+            if (depth > 0 && independentTarget(node)) {
+                // A nested action or scrolling viewport owns a new hit path, including an empty overlay.
+                best = null;
+                enclosingHrefs = List.of();
+            }
             boolean boundedContent = children == 0 || depth > 0 && bounds.area() <= window.area() / 2;
             List<String> hrefs = node.hrefs();
             if (depth > 0 && boundedContent && hrefs != null && !hrefs.isEmpty())
@@ -169,7 +199,7 @@ public final class AssistContentExtractor {
             return true;
         }
 
-        SystemAssistContent.Result directTranslatedLink(Window selected, Bounds clip) {
+        Extraction directTranslatedLink(Window selected, Bounds clip) {
             // Verify a visual hit within the remaining budget before reading the leaf's own content.
             int budget = Math.min(remaining, MAX_NODES - childReads);
             Node parent = selected.root;
@@ -197,7 +227,12 @@ public final class AssistContentExtractor {
                     }
                     Bounds visible = nominal.offset(shift).clip(clip);
                     if (!visible.contains(x, y)) continue;
-                    if (hit != null) return null;
+                    // A later independent viewport can cover a full-window background. Within it,
+                    // overlapping rows or shifted siblings still have no unambiguous owner.
+                    if (hit != null && !(depth == 0 && clip.equals(hitBounds) && Translation.NONE.equals(hitShift)
+                            && Translation.NONE.equals(shift) && independentTarget(child) && child.children() > 0
+                            && hit.children() == 0 && !privateNode(hit) && !independentTarget(hit) && hit.point() == null))
+                        return null;
                     hit = child;
                     hitBounds = visible;
                     hitShift = shift;
@@ -205,8 +240,10 @@ public final class AssistContentExtractor {
                 if (hit == null || protectedNode(hit, hit.assistBlocked())) return null;
                 if (!Translation.NONE.equals(hitShift)) {
                     if (hit.children() != 0) return null;
-                    SystemAssistContent.Result link = content(hit, List.of(), hitBounds.area() <= window.area() / 2);
-                    return link.links().isEmpty() ? null : link;
+                    SystemAssistContent.Result link = webViewport(hit) ? SystemAssistContent.Result.EMPTY
+                            : content(hit, List.of(), hitBounds.area() <= window.area() / 2);
+                    ResultReceiver callback = hit.point();
+                    return link.links().isEmpty() && callback == null ? null : new Extraction(link, null, callback);
                 }
                 if (hit.blocked()) return null;
                 parent = hit;
@@ -216,7 +253,8 @@ public final class AssistContentExtractor {
         }
 
         void collect(Node node, long originX, long originY, Bounds clip, int depth, Accumulator out) {
-            if (node == null || depth > MAX_DEPTH || remaining-- <= 0 || out.full() || !node.visible() || privateNode(node)) return;
+            if (node == null || depth > MAX_DEPTH || remaining-- <= 0 || out.full() || !node.visible()
+                    || privateNode(node) || webViewport(node)) return;
             Bounds bounds = bounds(node, originX, originY).clip(clip);
             if (bounds.area() <= 0) return;
             SystemAssistContent.Result value = content(node, List.of(), depth > 0 && bounds.area() <= window.area() / 2);
@@ -242,6 +280,16 @@ public final class AssistContentExtractor {
     }
     private static boolean privateNode(Node node) {
         return protectedNode(node, node.blocked());
+    }
+    private static boolean webViewport(Node node) {
+        return node.className() != null && node.className().endsWith("WebView");
+    }
+    private static boolean independentTarget(Node node) {
+        String name = node.className();
+        return node.clickable() || node.scrollX() != 0 || node.scrollY() != 0 || name != null
+                && (name.endsWith("RecyclerView") || name.endsWith("ListView") || name.endsWith("ScrollView")
+                || name.endsWith("ViewPager") || name.endsWith("ViewPager2")
+                || name.endsWith("CardView") || name.endsWith("Button"));
     }
     private static boolean protectedNode(Node node, boolean blocked) {
         String name = node.className();
@@ -330,6 +378,15 @@ public final class AssistContentExtractor {
             return new Translation((int) x, (int) y);
         }
         public int inputType() { return view.getInputType(); }
+        public boolean clickable() { return view.isClickable() || view.isLongClickable(); }
+        public ResultReceiver point() {
+            Bundle extras = view.getExtras();
+            if (extras == null) return null;
+            try {
+                Object value = extras.get(SourceTouch.KEY);
+                return value instanceof ResultReceiver receiver && value.getClass() == ResultReceiver.class ? receiver : null;
+            } catch (RuntimeException invalidExtras) { return null; }
+        }
         public String className() { return view.getClassName(); }
         public CharSequence text() { return view.getText(); }
         public CharSequence description() { return view.getContentDescription(); }

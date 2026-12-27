@@ -356,6 +356,7 @@ public final class HostScopeCaptureHooks {
             try {
                 bitmapHanded = usesBitmap;
                 boolean structuredTaken = ScopeStructuredEvidence.deliver(result, structuredUrls,
+                        structuredUrls.length > 0 && response.getBoolean(ScopeCapturePayload.DIRECT_HIT_KEY),
                         () -> deliver.invoke(listener, result));
                 String structuredDelivery = structuredTaken ? "consumed"
                         : structuredUrls.length == 0 ? "none" : "not_consumed";

@@ -207,6 +207,12 @@ final class HostResultWindowHooks {
 
     static void bindCard(View view, View.OnClickListener normal, Object model, ResultWindowSettings settings,
                          BooleanSupplier active, Consumer<String> diagnostic) {
+        HostRecognitionEnhancer.LinkCard card = HostRecognitionEnhancer.linkCard(model);
+        if (card != null && card.tools()) {
+            // This opens a chooser inside the module. It has no external freeform target.
+            ResultCardGestures.bind(view, normal, normal, settings, active);
+            return;
+        }
         ResultCardGestures.bind(view,
                 selected -> requestCard(new CardRequest(model, selected, normal, active, false, diagnostic)),
                 selected -> requestCard(new CardRequest(model, selected, normal, active, true, diagnostic)),

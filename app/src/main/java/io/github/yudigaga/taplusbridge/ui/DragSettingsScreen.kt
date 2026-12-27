@@ -456,8 +456,11 @@ private fun recognitionChannelSummary(channel: RecognitionChannels.Channel) = wh
     RecognitionChannels.Channel.CLIPBOARD -> "处理传送门收到的剪贴板内容，不读取其他历史剪贴板"
 }
 
-private fun directionLabel(direction: String) = when (direction) { "up" -> "向上"; "down" -> "向下"; "left" -> "向左"; else -> "向右" }
+internal fun directionLabel(direction: String) = when (direction) { "up" -> "向上"; "down" -> "向下"; "left" -> "向左"; else -> "向右" }
 internal fun dragActionLabel(action: String) = when (action) {
     "portal" -> "模块能力菜单"; "share" -> "分享"; "browser" -> "浏览器打开"; "rules" -> "按模块规则用对应应用打开"
-    "lens" -> "识图"; "translate" -> "翻译"; "copy" -> "复制"; else -> "不执行操作"
+    "lens" -> "识图"; "translate" -> "翻译"; "copy" -> "复制"
+    "copy_original" -> "复制原始链接"; "copy_clean" -> "复制纯净链接"
+    "share_clean" -> "分享纯净链接"; "open_other" -> "使用其他应用打开"
+    else -> "不执行操作"
 }

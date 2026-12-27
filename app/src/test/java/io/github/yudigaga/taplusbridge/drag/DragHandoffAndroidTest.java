@@ -156,7 +156,7 @@ public final class DragHandoffAndroidTest {
                 null, "text/plain", 0, 0, "https://example.com/original"));
         assertNotNull(DragActionStore.take(context, token));
         assertNull(DragActionStore.complete(context, token, "OCR", List.of("intent://untrusted")));
-        assertNull(DragActionStore.complete(context, token, "OCR", java.util.Collections.nCopies(65, "https://example.com")));
+        assertNull(DragActionStore.complete(context, token, "OCR", java.util.Collections.nCopies(io.github.yudigaga.taplusbridge.recognition.LinkExtractor.MAX_RESULTS + 1, "https://example.com")));
         String ready = DragActionStore.complete(context, token, "OCR https://example.org/ocr",
                 List.of("https://example.com/card", "https://example.org/ocr", "https://example.com/card"));
         assertNotNull(ready);

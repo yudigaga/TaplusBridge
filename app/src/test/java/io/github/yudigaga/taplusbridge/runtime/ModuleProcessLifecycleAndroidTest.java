@@ -107,6 +107,24 @@ public final class ModuleProcessLifecycleAndroidTest {
         assertTrue(((java.util.Map<?, ?>) pending.get(retained)).isEmpty());
         owner.stop().destroy();
     }
+    @Test public void remainingDownloadsStayAvailableUntilReturnOrTheOriginalSessionDeadline() {
+        String magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=";
+        var links = new java.util.ArrayList<String>();
+        for (int i = 0; i < 129; i++) links.add(magnet + i);
+        var batches = new io.github.yudigaga.taplusbridge.links.DownloadBatches(links, "com.ylmf.androidclient");
+        var activity = Robolectric.buildActivity(androidx.activity.ComponentActivity.class).get();
+        var target = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(links.get(0)));
+        long deadline = android.os.SystemClock.elapsedRealtime() + 10_000;
+        batches.launch(activity, target, false, deadline);
+        assertEquals(1, ModuleProcessLifecycle.activeLeaseCountForTest());
+        advance(4_000); assertEquals(0, exits.get());
+        assertTrue(batches.returned()); assertFalse(batches.returned());
+        assertEquals(0, ModuleProcessLifecycle.activeLeaseCountForTest());
+        assertEquals(links.subList(64, 129), batches.remaining());
+        batches.launch(activity, target, false, deadline);
+        advance(6_000); assertEquals(0, ModuleProcessLifecycle.activeLeaseCountForTest());
+        advance(3_000); assertEquals(1, exits.get());
+    }
     @Test public void onlyTheModulesOwnOrdinaryUidProcessesMayBeRetired() {
         String app = "io.github.yudigaga.taplusbridge";
         assertTrue(ModuleProcessLifecycle.eligible(app, app, 10123, 10123));

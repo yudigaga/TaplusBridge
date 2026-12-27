@@ -16,10 +16,17 @@ public final class AppPolicies {
     private static final Overrides INHERIT = new Overrides(null, null, null, null);
     private final Map<String, Overrides> apps;
 
-    public record Overrides(Boolean ocr, Boolean linkProbe, Integer recognitionDelay, Integer dragDelay) {
+    public record Overrides(Boolean ocr, Boolean linkProbe, Integer recognitionDelay, Integer dragDelay,
+                            Map<String, String> actions) {
+        public Overrides(Boolean ocr, Boolean linkProbe, Integer recognitionDelay, Integer dragDelay) {
+            this(ocr, linkProbe, recognitionDelay, dragDelay, Map.of());
+        }
         public Overrides {
             checkDelay(recognitionDelay);
             checkDelay(dragDelay);
+            if (actions == null || !DragSettings.DIRECTIONS.containsAll(actions.keySet())
+                    || !DragSettings.ACTIONS.containsAll(actions.values())) throw invalid();
+            actions = Collections.unmodifiableMap(new TreeMap<>(actions));
         }
         private static void checkDelay(Integer value) {
             if (value != null && (value < DragSettings.MIN_STAGE_DELAY || value > DragSettings.MAX_STAGE_DELAY))
@@ -53,6 +60,13 @@ public final class AppPolicies {
         Integer override = get(source).dragDelay();
         return override != null && scope.allows(source) ? override : global;
     }
+    public DragSettings dragFor(String source, SourceScopePolicy scope, DragSettings global) {
+        Map<String, String> actions = get(source).actions();
+        if (actions.isEmpty() || !scope.allows(source)) return global;
+        return new DragSettings(global.enabled, actions.getOrDefault("up", global.up), actions.getOrDefault("down", global.down),
+                actions.getOrDefault("left", global.left), actions.getOrDefault("right", global.right),
+                global.shareOnlySelected, global.shareTargets, global.recognitionDelayMillis, global.dragDelayMillis);
+    }
     public String toJson() {
         try {
             JSONObject entries = new JSONObject();
@@ -60,7 +74,8 @@ public final class AppPolicies {
                 Overrides value = entry.getValue();
                 entries.put(entry.getKey(), new JSONObject()
                         .put("ocr", value.ocr()).put("linkProbe", value.linkProbe())
-                        .put("recognitionDelay", value.recognitionDelay()).put("dragDelay", value.dragDelay()));
+                        .put("recognitionDelay", value.recognitionDelay()).put("dragDelay", value.dragDelay())
+                        .put("directions", value.actions().isEmpty() ? null : new JSONObject(value.actions())));
             }
             String raw = new JSONObject().put("schema", 1).put("apps", entries).toString();
             if (raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES)
@@ -79,10 +94,20 @@ public final class AppPolicies {
                 String source = keys.next();
                 if (!HostPolicy.validTarget(source)) throw invalid();
                 JSONObject value = entries.getJSONObject(source);
+                Map<String, String> actions = new TreeMap<>();
+                if (value.has("directions")) {
+                    JSONObject sides = value.getJSONObject("directions");
+                    for (var names = sides.keys(); names.hasNext();) {
+                        String direction = names.next();
+                        actions.put(direction, (String) sides.get(direction));
+                    }
+                    if (actions.isEmpty()) throw invalid();
+                }
                 Overrides choices = new Overrides((Boolean) value.opt("ocr"), (Boolean) value.opt("linkProbe"),
-                        (Integer) value.opt("recognitionDelay"), (Integer) value.opt("dragDelay"));
+                        (Integer) value.opt("recognitionDelay"), (Integer) value.opt("dragDelay"), actions);
                 int fields = (choices.ocr() == null ? 0 : 1) + (choices.linkProbe() == null ? 0 : 1)
-                        + (choices.recognitionDelay() == null ? 0 : 1) + (choices.dragDelay() == null ? 0 : 1);
+                        + (choices.recognitionDelay() == null ? 0 : 1) + (choices.dragDelay() == null ? 0 : 1)
+                        + (actions.isEmpty() ? 0 : 1);
                 if (fields == 0 || value.length() != fields) throw invalid();
                 checked.put(source, choices);
             }

@@ -45,7 +45,7 @@ public final class DragNativeImport {
             ConfigStore latest = new ConfigStore(context);
             if (!admitted.getBoolean("accepted") || !latest.enabled() || !latest.getDragSettings().enabled
                     || !latest.sourceScope().allows(source) || "none".equals(action)
-                    || !latest.getDragSettings().action(direction).equals(action)) return declined("gesture_expired");
+                    || !latest.getDragSettings(source).action(direction).equals(action)) return declined("gesture_expired");
             String token = DragActionStore.issue(context, action, payload); payload = null;
             Bundle result = new Bundle(); result.putString("token", token); return result;
         } catch (IOException | RuntimeException unavailable) { return declined("invalid_payload"); }

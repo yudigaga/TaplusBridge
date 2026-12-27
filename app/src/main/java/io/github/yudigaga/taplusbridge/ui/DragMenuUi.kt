@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -26,6 +27,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
+import io.github.yudigaga.taplusbridge.recognition.DownloadSelection
+import io.github.yudigaga.taplusbridge.recognition.LinkExtractor
 import java.util.function.Consumer
 import java.util.function.IntConsumer
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -55,7 +58,7 @@ object DragMenuUi {
         multiple: Boolean,
         executeLabel: String,
         onExecute: Consumer<BooleanArray>,
-    ) = install(activity, title, summary, labels, multiple, executeLabel, onExecute = onExecute)
+    ) = install(activity, title, boundedSummary(summary, labels), labels, multiple, executeLabel, onExecute = onExecute)
 
     @JvmStatic fun showLinkSelection(
         activity: ComponentActivity,
@@ -63,7 +66,11 @@ object DragMenuUi {
         labels: List<String>,
         checks: BooleanArray,
         onExecute: Consumer<BooleanArray>,
-    ) = install(activity, "选择要添加的链接", summary, labels, true, "按规则添加", checks = checks, onExecute = onExecute)
+    ) {
+        val downloads = DownloadSelection.inspect(labels)
+        install(activity, "选择要添加的链接", boundedSummary(summary, labels), downloads.labels(), true, "按规则添加",
+            checks = checks, downloads = downloads, onExecute = onExecute)
+    }
 
     @JvmStatic fun showWebLinks(
         activity: ComponentActivity,
@@ -71,10 +78,13 @@ object DragMenuUi {
         original: Boolean,
         onOriginalChanged: Consumer<Boolean>?,
         onSelected: IntConsumer,
-    ) = install(activity, "选择要打开的网页", "选择后立即执行", labels, false, null,
+    ) = install(activity, "选择要打开的网页", boundedSummary("选择后立即执行", labels), labels, false, null,
         original = original, onOriginalChanged = onOriginalChanged) { checked ->
         onSelected.accept(checked.indexOfFirst { it })
     }
+
+    private fun boundedSummary(summary: String, links: List<String>): String =
+        if (links.size == LinkExtractor.MAX_RESULTS) "$summary。已达 ${links.size} 条上限，如有更多链接请分段识别" else summary
 
     private fun install(
         activity: ComponentActivity,
@@ -84,6 +94,7 @@ object DragMenuUi {
         multiple: Boolean,
         executeLabel: String?,
         checks: BooleanArray? = null,
+        downloads: DownloadSelection? = null,
         original: Boolean = false,
         onOriginalChanged: Consumer<Boolean>? = null,
         onExecute: Consumer<BooleanArray>,
@@ -97,7 +108,7 @@ object DragMenuUi {
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 ) {
                     ChoiceDialog(title, summary, labels, multiple, executeLabel, activity::finish, onExecute,
-                        checks, original, onOriginalChanged)
+                        checks, downloads, original, onOriginalChanged)
                 }
             }
         }
@@ -113,6 +124,7 @@ object DragMenuUi {
     cancel: () -> Unit,
     execute: Consumer<BooleanArray>,
     checks: BooleanArray?,
+    downloads: DownloadSelection?,
     original: Boolean,
     onOriginalChanged: Consumer<Boolean>?,
 ) {
@@ -139,7 +151,8 @@ object DragMenuUi {
                 }
                 if (multiple && labels.size > 1) {
                     CheckboxPreference(
-                        title = "全部内容", summary = "已选择 ${checked.count { it }} / ${labels.size} 项",
+                        title = if (downloads == null) "全部内容" else "全选",
+                        summary = downloads?.summary(checked) ?: "已选择 ${checked.count { it }} / ${labels.size} 项",
                         checked = checked.all { it },
                         onCheckedChange = { value -> update(BooleanArray(labels.size) { value }) },
                         modifier = Modifier.testTag("drag.menu.all").semantics {
@@ -147,31 +160,41 @@ object DragMenuUi {
                         },
                     )
                 }
-                Column(Modifier.heightIn(max = maximumHeight).verticalScroll(rememberScrollState()).testTag("drag.menu.list")) {
-                    labels.forEachIndexed { index, label ->
-                        val itemTitle = label.substringBefore('\n')
-                        val itemSummary = label.substringAfter('\n', "")
-                        val modifier = Modifier.testTag("drag.menu.item.$index")
-                        when {
-                            executeLabel == null -> ArrowPreference(
-                                title = itemTitle, summary = itemSummary,
-                                onClick = { execute.accept(BooleanArray(labels.size) { it == index }) },
-                                modifier = modifier,
-                            )
-                            multiple -> CheckboxPreference(
-                                title = itemTitle, summary = itemSummary, checked = checked[index],
-                                onCheckedChange = { value -> update(checked.copyOf().also { it[index] = value }) },
-                                modifier = modifier.semantics {
-                                    toggleableState = if (checked[index]) ToggleableState.On else ToggleableState.Off
-                                },
-                            )
-                            else -> RadioButtonPreference(
-                                title = itemTitle, summary = itemSummary, selected = checked[index],
-                                onClick = { checked = BooleanArray(labels.size) { it == index } },
-                                modifier = modifier.semantics { selected = checked[index] },
-                            )
-                        }
+                val duplicates = remember(downloads, checked) { downloads?.duplicates(checked) ?: 0 }
+                if (downloads != null && duplicates > 0) {
+                    TextButton("排除重复（$duplicates 条）", { update(downloads.withoutDuplicates(checked)) },
+                        Modifier.fillMaxWidth().testTag("drag.menu.duplicates"))
+                }
+                val row: @Composable (Int) -> Unit = { index ->
+                    val label = labels[index]
+                    val itemTitle = label.substringBefore('\n')
+                    val itemSummary = label.substringAfter('\n', "")
+                    val modifier = Modifier.testTag("drag.menu.item.$index")
+                    when {
+                        executeLabel == null -> ArrowPreference(
+                            title = itemTitle, summary = itemSummary,
+                            onClick = { execute.accept(BooleanArray(labels.size) { it == index }) },
+                            modifier = modifier,
+                        )
+                        multiple -> CheckboxPreference(
+                            title = itemTitle, summary = itemSummary, checked = checked[index],
+                            onCheckedChange = { value -> update(checked.copyOf().also { it[index] = value }) },
+                            modifier = modifier.semantics {
+                                toggleableState = if (checked[index]) ToggleableState.On else ToggleableState.Off
+                            },
+                        )
+                        else -> RadioButtonPreference(
+                            title = itemTitle, summary = itemSummary, selected = checked[index],
+                            onClick = { checked = BooleanArray(labels.size) { it == index } },
+                            modifier = modifier.semantics { selected = checked[index] },
+                        )
                     }
+                }
+                val list = Modifier.heightIn(max = maximumHeight).testTag("drag.menu.list")
+                if (downloads != null || labels.size > 64) {
+                    LazyColumn(list) { items(labels.size) { row(it) } }
+                } else {
+                    Column(list.verticalScroll(rememberScrollState())) { labels.indices.forEach { row(it) } }
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

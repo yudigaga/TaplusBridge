@@ -22,6 +22,7 @@ public final class ScopeCapturePayload {
     public static final int MAX_CONTENT_LENGTH = 128 * 1024;
     public static final int MAX_STRUCTURED_URLS = 8;
     public static final String STRUCTURED_URLS_KEY = "taplus_scope_structured_urls";
+    public static final String DIRECT_HIT_KEY = "taplus_scope_direct_hit";
     public static final long MAX_AGE_MILLIS = 10_000;
     public static final String LINK_URL_KEY = "taplus_scope_link_url";
     private static final Pattern ACTIVITY = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+");
@@ -42,6 +43,8 @@ public final class ScopeCapturePayload {
         boolean content = "content".equals(kind);
         boolean resume = "resume".equals(kind);
         boolean structured = response.containsKey(STRUCTURED_URLS_KEY);
+        if (response.containsKey(DIRECT_HIT_KEY)
+                && (!structured || !Boolean.TRUE.equals(response.get(DIRECT_HIT_KEY)))) throw invalid();
         if (structured) {
             if (!content && !"image".equals(kind)) throw invalid();
             structuredUrls(response);

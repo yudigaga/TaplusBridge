@@ -221,8 +221,7 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
                 RuntimeSnapshot config = configuration(); Context system = context.get();
                 if (!exclusive || display != 0 || count != 1 || device < 0 || config == null
                         || !unlocked(system) || DragGestureGate.suppressLongPress()
-                        || at != down || at > SystemClock.uptimeMillis() || SystemClock.uptimeMillis() - at > 300
-                        || DragSettings.DIRECTIONS.stream().allMatch(d -> "none".equals(config.drag.action(d)))) return;
+                        || at != down || at > SystemClock.uptimeMillis() || SystemClock.uptimeMillis() - at > 300) return;
                 // The native component decides its own long-press mode and privacy admission.
                 // This independent entry handles a single finger and leaves other streams alone.
                 int mode = Settings.System.getInt(system.getContentResolver(), "support_long_press_mode",
@@ -230,6 +229,8 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
                 if (mode != 1) return;
                 ScopeCaptureWindow.Snapshot target = windows.inspect(atms.get(), display, x, y);
                 if (!HostPolicy.validTarget(target.source) || !config.sourceScope.allows(target.source)) return;
+                DragSettings directions = config.dragFor(target.source);
+                if (DragSettings.DIRECTIONS.stream().allMatch(d -> "none".equals(directions.action(d)))) return;
                 long timeout = Settings.System.getInt(system.getContentResolver(), "support_long_press_time_out",
                         ViewConfiguration.getLongPressTimeout() + 50);
                 if (timeout < 100 || timeout > 5_000) return;
@@ -578,7 +579,7 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
                 || !(request.get("source") instanceof String source) || !(request.get("direction") instanceof String direction)
                 || run == null || !token.equals(run.token) || !valid(run, config) || run.consumed
                 || !run.gesture.released() || !source.equals(run.target.source) || !direction.equals(run.direction())
-                || "none".equals(config.drag.action(direction))
+                || "none".equals(config.dragFor(source).action(direction))
                 || SystemClock.elapsedRealtime() - run.releasedAt >= RELEASE_GRACE_MILLIS) {
             log("consume_rejected reason=gesture_invalid");
             return Bundle.EMPTY;
@@ -591,7 +592,7 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
             return Bundle.EMPTY;
         }
         run.consumed = true;
-        Bundle result = new Bundle(); result.putBoolean("accepted", true); result.putString("action", config.drag.action(direction));
+        Bundle result = new Bundle(); result.putBoolean("accepted", true); result.putString("action", config.dragFor(source).action(direction));
         log("imported direction=" + direction); return result;
     }
 
@@ -637,10 +638,11 @@ public final class SystemLongPressDrag implements RuntimeServer.DragGestures {
         }
         result.putFloat("origin_x", run.target.x); result.putFloat("origin_y", run.target.y);
         result.putFloat("screen_width", run.width); result.putFloat("screen_height", run.height); result.putFloat("density", run.density);
-        for (String side : DragSettings.DIRECTIONS) result.putString("action_" + side, run.config.drag.action(side));
+        DragSettings directions = run.config.dragFor(run.target.source);
+        for (String side : DragSettings.DIRECTIONS) result.putString("action_" + side, directions.action(side));
         result.putString("state", run.gesture.released() ? "released" : "holding");
         String direction = run.direction();
-        if (direction != null) { result.putString("direction", direction); result.putString("action", run.config.drag.action(direction)); }
+        if (direction != null) { result.putString("direction", direction); result.putString("action", directions.action(direction)); }
         if (direction != null || run.gesture.direction() != null) result.putBoolean("dragging", true);
         if (io.github.yudigaga.taplusbridge.recognition.RouteLink.valid(run.cardLink)) result.putString("card_link", run.cardLink);
         result.putLong("native_at", run.stages.nativeAt());

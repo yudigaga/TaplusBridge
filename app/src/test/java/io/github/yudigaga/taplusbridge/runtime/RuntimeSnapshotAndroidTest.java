@@ -329,6 +329,26 @@ public final class RuntimeSnapshotAndroidTest {
                 .put("native",true).put("independent",false).put("mode","ROOT")
                 .put("rules",new org.json.JSONArray()).put(ConfigStore.CLOUD_LINK_HANDOFF_KEY,true);
     }
+    @Test public void appDirectionsOverrideOnlySelectedSidesAndInheritFutureGlobalChanges() {
+        String source = "com.example.reader";
+        config.setDragSettings(new DragSettings(true,"portal","share","lens","translate",false,List.of()));
+        var before = RuntimeSnapshot.current(context);
+        config.setAppPolicies(AppPolicies.empty().with(source,new Overrides(null,null,null,null,
+                java.util.Map.of("up","copy_clean","left","none"))));
+        var current = RuntimeSnapshot.parse(RuntimeSnapshot.from(context));
+        assertNotEquals(before.identity,current.identity);
+        assertEquals("copy_clean", current.dragFor(source).action("up"));
+        assertEquals("none", current.dragFor(source).action("left"));
+        assertEquals("share", current.dragFor(source).action("down"));
+        assertEquals("portal", current.dragFor("com.example.other").action("up"));
+        config.setDragSettings(new DragSettings(true,"rules","browser","lens","copy",false,List.of()));
+        assertEquals("browser",config.getDragSettings(source).action("down"));
+        assertEquals("copy_clean",config.getDragSettings(source).action("up"));
+        assertEquals("rules",config.getDragSettings(null).action("up"));
+        assertThrows(IllegalArgumentException.class,()->new Overrides(null,null,null,null,java.util.Map.of("up","invalid")));
+        assertThrows(IllegalArgumentException.class,()->new Overrides(null,null,null,null,java.util.Map.of("diagonal","copy")));
+    }
+
     @Test public void schemaEightAndPartialOverridesRetainCustomTimingAndIsolateSources() throws Exception {
         config.setDragSettings(new DragSettings(true,"portal","share","lens","translate",false,List.of(),1350,2700));
         String app = "com.example.reader", other = "com.example.other";

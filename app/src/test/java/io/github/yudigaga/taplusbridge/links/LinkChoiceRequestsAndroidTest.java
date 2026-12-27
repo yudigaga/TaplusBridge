@@ -96,10 +96,61 @@ public final class LinkChoiceRequestsAndroidTest {
     }
     @Test public void malformedOversizedAndDisabledRequestsCreateNoCapability() throws Exception {
         assertNull(prepare(List.of(), null, true)); assertNull(prepare(List.of("javascript:alert(1)"), null, true));
-        assertNull(prepare(java.util.Collections.nCopies(65, URL), null, true));
+        assertNull(prepare(java.util.Collections.nCopies(io.github.yudigaga.taplusbridge.recognition.LinkExtractor.MAX_RESULTS + 1, URL), null, true));
         config.setRecognitionEnabled(false); assertNull(prepare(List.of(URL), null, true));
         config.setRecognitionEnabled(true); config.setEnabled(false); assertNull(prepare(List.of(URL), null, true));
     }
+    @Test public void hostClipboardMayPrepareTheEntireBoundedSelectionButCannotDispatchIt() throws Exception {
+        ArrayList<String> links = new ArrayList<>();
+        for (int i = 0; i < 256; i++) links.add(MAGNET + "&dn=Item" + i);
+        Bundle input = new Bundle(); input.putStringArrayList("links", links); input.putBoolean("clipboard", true);
+        ShadowBinder.setCallingUid(hostUid);
+        Intent chooser = provider.call("link_choice_prepare", null, input).getParcelable("direct");
+        assertNotNull(chooser);
+        assertEquals(Set.of("token"), chooser.getExtras().keySet());
+        Bundle result = consume(chooser.getStringExtra("token"));
+        assertEquals(links, result.getStringArrayList("links")); assertTrue(result.getBoolean("clipboard"));
+        links.add(MAGNET);
+        assertTrue(provider.call("link_choice_prepare", null, input).isEmpty());
+    }
+
+    @Test public void onlyVerifiedHostsCanPrepareToolsAndOnlyAnOpaqueTicketLeavesTheProvider() throws Exception {
+        Bundle input = new Bundle();
+        input.putStringArrayList("links", new ArrayList<>(List.of(URL,MAGNET)));
+        input.putBoolean("clipboard", true);
+        ShadowBinder.setCallingUid(hostUid + 1);
+        assertTrue(provider.call("link_tools_prepare", null, input).isEmpty());
+        ShadowBinder.setCallingUid(hostUid);
+        Intent tools = provider.call("link_tools_prepare", null, input).getParcelable("direct");
+        assertNotNull(tools);
+        assertEquals(LinkToolsActivity.class.getName(), tools.getComponent().getClassName());
+        assertEquals(Set.of("token"), tools.getExtras().keySet());
+        String ticket = tools.getStringExtra("token");
+        assertEquals(List.of(URL,MAGNET), consume(ticket).getStringArrayList("links"));
+        assertNull(consume(ticket));
+        input.putString("source","com.example.reader");
+        assertTrue(provider.call("link_tools_prepare", null, input).isEmpty());
+    }
+
+    @Test public void sceneEvidenceIsEphemeralAndBoundToTheSuppliedAddresses() throws Exception {
+        Bundle body = new Bundle();
+        body.putString("scene_text", "电话 138 0000 0000");
+        body.putIntArray("origins", new int[]{1});
+        assertNull(LinkChoiceRequests.prepareScene(context,List.of(),null,true,body));
+        Intent tool = LinkChoiceRequests.prepareScene(context,List.of(URL),null,true,body);
+        assertNotNull(tool);
+        assertEquals(Set.of("token"),tool.getExtras().keySet());
+        body.getIntArray("origins")[0]=0;
+        Bundle found = consume(tool.getStringExtra("token"));
+        assertArrayEquals(new int[]{1},found.getIntArray("origins"));
+        assertEquals("电话 138 0000 0000",found.getString("scene_text"));
+        assertNull(consume(tool.getStringExtra("token")));
+        body.remove("origins");
+        assertNotNull(LinkChoiceRequests.prepareScene(context,List.of(),null,true,body));
+        body.putString("unknown", "untrusted");
+        assertNull(LinkChoiceRequests.prepareScene(context,List.of(),null,true,body));
+    }
+
     @Test public void boundedCapacityRetainsExistingLiveCapabilities() throws Exception {
         Intent first = null;
         for (int i = 0; i < 16; i++) { Intent next = prepare(List.of(URL), null, true); assertNotNull(next); if (first == null) first = next; }

@@ -17,7 +17,8 @@ import java.util.regex.Pattern;
 public final class LinkExtractor {
     public static final int MAX_INPUT_LENGTH = 128 * 1024;
     public static final int MAX_URL_LENGTH = 8192;
-    public static final int MAX_RESULTS = 64;
+    public static final int MAX_RESULTS = 256;
+    private static final Pattern FILE_BOUNDARY = Pattern.compile("(?i)(?<=\\|/)[\\p{Z},，、;；]+(?=ed2k://\\|file\\||magnet:\\?|https?://)");
     private static final Pattern ENTITY = Pattern.compile("&(?:amp|lt|gt|quot|apos|nbsp|#[0-9]{1,7}|#x[0-9a-fA-F]{1,6});");
     private static final Pattern URL_TOKEN = Pattern.compile("(?i)(?<![a-z0-9_])(?:"
             + "(?:magnet:\\?|ed2k://\\|file\\|[^|/<>\"\\p{Cc}\\p{Zl}\\p{Zp}]+\\||ed2k://)[^\\s<>\\\"\\p{Cc}]+"
@@ -30,31 +31,65 @@ public final class LinkExtractor {
 
     private LinkExtractor() { }
 
+    public record VisibleHttp(int start, int end, String url) { }
+
+    /** Retains original character indices for a touch or a selection inside a TextView. */
+    public static List<VisibleHttp> visibleHttp(String text) {
+        if (text == null || text.isEmpty() || text.length() > MAX_INPUT_LENGTH) return List.of();
+        Matcher matcher = URL_TOKEN.matcher(text);
+        List<VisibleHttp> results = new ArrayList<>();
+        while (matcher.find() && results.size() < MAX_RESULTS) {
+            String token = matcher.group();
+            if (token.length() > MAX_URL_LENGTH || token.contains("…") || token.endsWith("...")) continue;
+            String value = matcher.start() == 0 && matcher.end() == text.length()
+                    ? token : trimPunctuation(token);
+            if (RouteLink.validHttp(value) && validUrl(value))
+                results.add(new VisibleHttp(matcher.start(), matcher.start() + value.length(), value));
+        }
+        return List.copyOf(results);
+    }
+
     public static List<String> extract(String raw) {
-        return extract(raw, MAX_RESULTS);
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_INPUT_LENGTH) return List.of();
+        return readInput(raw, false);
     }
 
     public static List<String> sharedText(String raw) {
         if (raw == null || raw.isBlank()) return List.of();
         if (raw.length() > MAX_INPUT_LENGTH) throw new IllegalArgumentException("share_too_large");
+        return readInput(raw, true);
+    }
+
+    private static List<String> readInput(String raw, boolean strict) {
+        if (raw.contains("|/")) raw = FILE_BOUNDARY.matcher(raw).replaceAll("\n");
+        if (strict) checkLengths(raw);
+        // Keep multi-line markup together, but preserve a full address on its own line.
+        boolean markup = TAG.matcher(raw).find() || raw.indexOf('&') >= 0 && TAG.matcher(decodeEntities(raw)).find();
+        Set<String> links = new LinkedHashSet<>();
+        for (String line : markup ? new String[]{raw} : raw.split("\\R")) {
+            String address = line.trim();
+            if (address.isEmpty() || !markup && !URL_TOKEN.matcher(address).find()) continue;
+            boolean standalone = URL_TOKEN.matcher(address).matches() && RouteLink.validHttp(address) && validUrl(address)
+                    && !address.contains("…") && !address.endsWith("...") && !ENTITY.matcher(address).find()
+                    && !address.substring(trimPunctuation(address).length()).matches(".*[)）\\]}].*");
+            for (String link : standalone ? List.of(address) : extract(line, MAX_RESULTS + 1)) {
+                if (links.size() == MAX_RESULTS && !links.contains(link)) {
+                    if (strict) throw new IllegalArgumentException("too_many_links");
+                    return immutable(links);
+                }
+                links.add(link);
+            }
+        }
+        return immutable(links);
+    }
+
+    private static void checkLengths(String raw) {
         Matcher tokens = URL_TOKEN.matcher(raw);
         while (tokens.find()) {
             String token = RouteLink.normalizePastedEd2k(tokens.group());
             if (token.length() > MAX_URL_LENGTH && trimPunctuation(token).length() > MAX_URL_LENGTH)
                 throw new IllegalArgumentException("address_too_long");
         }
-        // Card metadata may span lines. Only plain-text shares provide independent address lines.
-        boolean markup = TAG.matcher(raw).find() || TAG.matcher(decodeEntities(raw)).find();
-        Set<String> links = new LinkedHashSet<>();
-        for (String line : markup ? new String[]{raw} : raw.split("\\R")) {
-            String address = line.trim();
-            if (address.isEmpty() || !markup && !URL_TOKEN.matcher(address).find()) continue;
-            if (URL_TOKEN.matcher(address).matches() && RouteLink.validHttp(address) && validUrl(address)
-                    && !address.contains("…") && !address.endsWith("...")) links.add(address);
-            else links.addAll(extract(line, MAX_RESULTS + 1));
-            if (links.size() > MAX_RESULTS) throw new IllegalArgumentException("too_many_links");
-        }
-        return immutable(links);
     }
 
     private static List<String> extract(String raw, int limit) {

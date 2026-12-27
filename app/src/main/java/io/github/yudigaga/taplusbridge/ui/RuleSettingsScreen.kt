@@ -218,7 +218,7 @@ private fun RuleRepository.ImportPreview.summaryLines(): List<String> = buildLis
                 (!onlyInstalled || pkg in appMap) && (query.isBlank() || pkg.contains(query, true)
                     || appMap[pkg]?.label?.contains(query, true) == true || rules.any { it.host.contains(query, true) || it.sourcePackage.contains(query, true) })
             }.toList().sortedWith(compareBy({ it.first !in appMap }, { appMap[it.first]?.label ?: it.first }))
-            LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("rules.list"), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
                     SettingsCard {
                         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -232,6 +232,7 @@ private fun RuleRepository.ImportPreview.summaryLines(): List<String> = buildLis
                                 TextButton(if (onlyInstalled) "仅已安装 ✓" else "全部应用", { onlyInstalled = !onlyInstalled }, Modifier.testTag("rules.installed"))
                                 TextButton("匹配预览", { dialog = "preview" }, Modifier.testTag("rules.preview"))
                             }
+                            TextButton("内容与链接测试台", { dialog = "lab" }, Modifier.fillMaxWidth().testTag("rules.lab"))
                         }
                     }
                 }
@@ -342,6 +343,7 @@ private fun RuleRepository.ImportPreview.summaryLines(): List<String> = buildLis
             changeRules { controller.clearManualRules(); dialog = "manage" }
         }
         "preview" -> RulePreview(controller) { dialog = null }
+        "lab" -> LinkLab(controller, apps, { dialog = null }, onChanged)
         "cleanup" -> CleanupDialog(controller, { dialog = "behavior" }) { onChanged(); dialog = "behavior" }
         "behavior" -> OverlayDialog(show = true, title = "打开行为", onDismissRequest = { dialog = null }) {
             Column(Modifier.heightIn(max = LocalWindowInfo.current.containerDpSize.height * .60f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -403,7 +405,7 @@ private fun RuleRepository.ImportPreview.summaryLines(): List<String> = buildLis
     } }
 }
 
-@Composable private fun ApplicationPicker(controller: SettingsController, apps: List<SettingsController.AppEntry>, source: Boolean,
+@Composable internal fun ApplicationPicker(controller: SettingsController, apps: List<SettingsController.AppEntry>, source: Boolean,
                                           selected: (String) -> Unit, dismiss: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     val maxHeight = LocalWindowInfo.current.containerDpSize.height * .60f
@@ -444,16 +446,53 @@ private fun RuleRepository.ImportPreview.summaryLines(): List<String> = buildLis
 }
 
 @Composable private fun CleanupDialog(controller: SettingsController, dismiss: () -> Unit, saved: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val original = remember { controller.queryCleanup() }
     var enabled by rememberSaveable { mutableStateOf(original.enabled()) }
     var rules by rememberSaveable { mutableStateOf(original.editorText()) }
+    var exceptions by rememberSaveable { mutableStateOf(original.exceptionsText()) }
     var showBuiltIns by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    var trial by remember { mutableStateOf<QueryCleanup.Preview?>(null) }
+    var transferring by remember { mutableStateOf(false) }
+    fun draft() = QueryCleanup.fromEditor(enabled, rules, exceptions)
+    fun invalidate() { trial = null; error = "" }
+    fun transfer(uri: Uri?, importing: Boolean) {
+        if (uri == null) return
+        transferring = true
+        invalidate()
+        scope.launch {
+            val work = io.github.yudigaga.taplusbridge.runtime.ModuleProcessLifecycle.acquire()
+            try {
+                if (importing) {
+                    val imported = withContext(Dispatchers.IO) {
+                        QueryCleanup.parse(readRuleFile(context, uri, 32_768))
+                    }
+                    rules = imported.editorText()
+                    exceptions = imported.exceptionsText()
+                    Toast.makeText(context, "已导入草稿，保存后生效", Toast.LENGTH_SHORT).show()
+                } else {
+                    val json = draft().toJson()
+                    withContext(Dispatchers.IO) {
+                        requireNotNull(context.contentResolver.openOutputStream(uri, "wt")) { "无法写入所选文件" }
+                            .use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    }
+                    Toast.makeText(context, "已导出链接清理规则", Toast.LENGTH_SHORT).show()
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (failure: Exception) { error = failure.message ?: "无法读写清理规则文件" }
+            finally { transferring = false; work.close() }
+        }
+    }
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { transfer(it, true) }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { transfer(it, false) }
     OverlayDialog(show = true, title = "链接清理", onDismissRequest = dismiss) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.heightIn(max = LocalWindowInfo.current.containerDpSize.height * .45f)
                 .verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SwitchPreference(enabled, { enabled = it; error = "" }, title = "自动清理追踪参数",
+                SwitchPreference(enabled, { enabled = it; invalidate() }, title = "自动清理追踪参数",
                     summary = "已内置常用规则，无需填写。关闭后手动规则也会停用。",
                     modifier = Modifier.testTag("cleanup.enabled")
                         .semantics { toggleableState = if (enabled) ToggleableState.On else ToggleableState.Off })
@@ -466,19 +505,47 @@ private fun RuleRepository.ImportPreview.summaryLines(): List<String> = buildLis
                     QuietText(QueryCleanup.SITES.joinToString("\n") { site ->
                         site.domains().joinToString("、") + " · " + site.names().joinToString("、")
                     }, Modifier.testTag("cleanup.sites"))
+                    QuietText("微信仅清理公众号文章链接。带签名、授权标记的地址、磁力和 ed2k 保留原文。")
                 }
-                TextField(rules, { rules = it; error = "" }, label = "手动补充规则（可留空）",
+                TextField(rules, { rules = it; invalidate() }, label = "手动补充规则（可留空）",
                     minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth().testTag("cleanup.rules"))
                 QuietText("每行填写完整域名和要删除的参数名，例如 example.com spm。手动规则只匹配该域名，参数名区分大小写。")
-                QuietText("带签名标记的地址、磁力和 ed2k 保留原文。可在链接选择页使用原链接。")
+                TextField(exceptions, { exceptions = it; invalidate() }, label = "例外域名（每行一个）",
+                    minLines = 2, maxLines = 4, modifier = Modifier.fillMaxWidth().testTag("cleanup.exceptions"))
+                QuietText("例外域名及其子域名保留原链接，优先于内置和手动规则。")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton("导入清理规则", {
+                        importer.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                    }, Modifier.weight(1f).testTag("cleanup.import"), enabled = !transferring)
+                    TextButton("导出清理规则", {
+                        try { draft(); exporter.launch("taplus-cleanup.json") }
+                        catch (failure: RuntimeException) { error = failure.message ?: "无法导出清理规则" }
+                    }, Modifier.weight(1f).testTag("cleanup.export"), enabled = !transferring)
+                }
+                QuietText("导入会替换草稿中的手动规则和例外域名，保留当前开关。可先试跑再保存。")
+                TextField(url, { url = it; invalidate() }, label = "粘贴链接试跑", singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("cleanup.url"))
+                QuietText("试跑、纯净复制和分享会离线展开最多 4 层明确跳转。普通打开只清理原网址的参数。")
+                TextButton("用当前草稿试跑", {
+                    invalidate()
+                    try { trial = draft().preview(url.trim()) }
+                    catch (failure: IllegalArgumentException) { error = failure.message ?: "请检查清理规则" }
+                }, Modifier.fillMaxWidth().testTag("cleanup.try"), enabled = !transferring && url.isNotBlank())
+                trial?.let { result ->
+                    if (result.redirects() > 0) QuietText("已展开 " + result.redirects() + " 层跳转")
+                    if (result.removed().isNotEmpty())
+                        QuietText("已删除 " + result.removed().joinToString("、"), Modifier.testTag("cleanup.removed"))
+                    if (result.reason().isNotEmpty()) QuietText(result.reason(), Modifier.testTag("cleanup.reason"))
+                    Text(result.url(), modifier = Modifier.testTag("cleanup.result"))
+                }
             }
             if (error.isNotEmpty()) Text(error, color = MiuixTheme.colorScheme.error, modifier = Modifier.testTag("cleanup.error"))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TextButton("取消", dismiss, Modifier.weight(1f).testTag("cleanup.cancel"))
                 TextButton("保存", {
-                    try { controller.setQueryCleanup(QueryCleanup.fromEditor(enabled, rules)); saved() }
+                    try { controller.setQueryCleanup(draft()); saved() }
                     catch (failure: RuntimeException) { error = failure.message ?: "保存失败" }
-                }, Modifier.weight(1f).testTag("cleanup.save"), colors = ButtonDefaults.textButtonColorsPrimary())
+                }, Modifier.weight(1f).testTag("cleanup.save"), enabled = !transferring, colors = ButtonDefaults.textButtonColorsPrimary())
             }
         }
     }
@@ -491,7 +558,9 @@ private fun readRuleFile(context: Context, uri: Uri, limit: Int): String {
         while (true) {
             val count = stream.read(buffer)
             if (count < 0) break
-            require(output.size() + count <= limit) { "文件超过 " + limit / 1_048_576 + " MiB" }
+            require(output.size() + count <= limit) {
+                if (limit < 1_048_576) "文件超过 " + limit / 1024 + " KiB" else "文件超过 " + limit / 1_048_576 + " MiB"
+            }
             output.write(buffer, 0, count)
         }
         output.toByteArray()

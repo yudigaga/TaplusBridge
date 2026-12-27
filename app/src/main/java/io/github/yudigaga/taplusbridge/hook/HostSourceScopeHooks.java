@@ -252,6 +252,7 @@ public final class HostSourceScopeHooks {
         BroadcastReceiver changed = new BroadcastReceiver() {
             @Override public void onReceive(Context ignored, Intent intent) {
                 // The broadcast carries no configuration; always read the authenticated source.
+                RecognitionHooks.invalidatePreviews();
                 worker.removeCallbacks(refresh); worker.post(refresh);
             }
         };

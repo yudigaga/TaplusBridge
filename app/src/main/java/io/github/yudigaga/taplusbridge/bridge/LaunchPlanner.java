@@ -142,7 +142,7 @@ public final class LaunchPlanner {
             // 115's direct magnet/ed2k receiver forwards its whole data string to the multiline editor.
             // Only this validated, rule-selected batch may carry LF; ordinary URI validation stays strict.
             String destination = String.join("\n", links);
-            if (destination.getBytes(StandardCharsets.UTF_8).length > 32768)
+            if (destination.getBytes(StandardCharsets.UTF_8).length > BatchLinks.MAX_BYTES)
                 return new PlanningResult(null, "invalid_request");
             Intent target = new Intent(Intent.ACTION_VIEW, Uri.parse(destination)).setPackage(targetPackage)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

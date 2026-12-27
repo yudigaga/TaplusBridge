@@ -86,6 +86,8 @@ final class LensResultGrid {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
+    // This view is inflated in the Xiaomi host, where module AppCompat theme resources are unavailable.
+    @android.annotation.SuppressLint("AppCompatCustomView")
     private static final class AspectImageView extends ImageView {
         AspectImageView(Context context) { super(context); }
         @Override protected void onMeasure(int widthSpec, int heightSpec) {

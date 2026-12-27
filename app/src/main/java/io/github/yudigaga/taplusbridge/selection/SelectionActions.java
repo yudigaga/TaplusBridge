@@ -1,6 +1,7 @@
 package io.github.yudigaga.taplusbridge.selection;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -9,14 +10,13 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.text.Editable;
 import android.text.InputType;
-import android.text.Spanned;
 import android.text.method.PasswordTransformationMethod;
-import android.text.style.URLSpan;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
 import android.view.WindowManager;
+import android.webkit.WebView;
 import android.widget.EditText;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -24,7 +24,6 @@ import io.github.yudigaga.taplusbridge.hook.HostPolicy;
 import io.github.yudigaga.taplusbridge.recognition.RouteLink;
 import java.lang.ref.WeakReference;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -34,6 +33,7 @@ import java.util.function.Supplier;
 /** Keeps the source's ActionMode and changes only recognized text translation / web actions. */
 public final class SelectionActions {
     private static final int TRANSLATION_ID = 0x0f0b0101, BROWSER_ID = 0x0f0b0102;
+    private static final int SCENE_ID = 0x0f0b0103;
     private static final Map<MenuItem, WeakReference<Wrapped>> OWNED = new WeakHashMap<>();
     private SelectionActions() { }
     /** Called before framework MenuItemImpl.invoke, which invokes its listener before the ActionMode callback. */
@@ -55,26 +55,32 @@ public final class SelectionActions {
     public static ActionMode.Callback wrap(View view, ActionMode.Callback callback, int type,
             String source, Supplier<SelectionTargets> targets) {
         if (callback == null || callback instanceof Wrapped || targets == null || type != ActionMode.TYPE_FLOATING
-                || !(view instanceof TextView text) || !eligible(text, source)) return callback;
-        return new Wrapped(text, callback, source, targets);
+                || !eligible(view, source) || view instanceof WebView && SourceTouch.current(view) == null) return callback;
+        return new Wrapped(view, callback, source, targets);
     }
 
-    static boolean eligible(TextView text, String source) {
+    static boolean eligible(View view, String source) {
         try {
-            if (!HostPolicy.validTarget(source) || !source.equals(text.getContext().getPackageName())
-                    || text instanceof EditText || text.getText() instanceof Editable || text.getKeyListener() != null
-                    || text.getTransformationMethod() instanceof PasswordTransformationMethod) return false;
-            if (text.getRootView().getLayoutParams() instanceof WindowManager.LayoutParams window
+            if (!HostPolicy.validTarget(source) || !source.equals(view.getContext().getPackageName())
+                    || !(view instanceof TextView || view instanceof WebView)) return false;
+            if (view.getRootView().getLayoutParams() instanceof WindowManager.LayoutParams window
                     && (window.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) return false;
-            int input = text.getInputType(), variation = input & InputType.TYPE_MASK_VARIATION;
-            if ((input & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT
-                    && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
-                    || (input & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return false;
-            Context context = text.getContext();
+            if (view instanceof TextView text) {
+                if (text instanceof EditText || text.getKeyListener() != null
+                        || text.getTransformationMethod() instanceof PasswordTransformationMethod) return false;
+                int input = text.getInputType(), variation = input & InputType.TYPE_MASK_VARIATION;
+                if ((input & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT
+                        && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                        || (input & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return false;
+            }
+            KeyguardManager keyguard = view.getContext().getSystemService(KeyguardManager.class);
+            if (keyguard == null || keyguard.isKeyguardLocked() || keyguard.isDeviceLocked()) return false;
+            Context context = view.getContext();
             Set<Context> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             while (context != null && seen.add(context)) {
                 if (context instanceof Activity activity) return activity.getWindow() != null
+                        && (!(view instanceof TextView text) || !(text.getText() instanceof Editable))
                         && (activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) == 0;
                 context = context instanceof ContextWrapper wrapper ? wrapper.getBaseContext() : null;
             }
@@ -83,7 +89,11 @@ public final class SelectionActions {
     }
 
     private static final class Wrapped extends ActionMode.Callback2 {
+        private final View view;
         private final TextView text;
+        private final SourceTouch point;
+        private SourceTouch.WebLink webLink;
+        private boolean webRequested;
         private final ActionMode.Callback original;
         private final String source;
         private final Supplier<SelectionTargets> targets;
@@ -91,8 +101,10 @@ public final class SelectionActions {
         private WeakReference<ActionMode> mode = new WeakReference<>(null);
         private SelectionTargets presented;
         private boolean destroyed;
-        Wrapped(TextView text, ActionMode.Callback original, String source, Supplier<SelectionTargets> targets) {
-            this.text = text; this.original = original; this.source = source; this.targets = targets;
+        Wrapped(View view, ActionMode.Callback original, String source, Supplier<SelectionTargets> targets) {
+            this.view = view; text = view instanceof TextView label ? label : null;
+            point = SourceTouch.current(view);
+            this.original = original; this.source = source; this.targets = targets;
         }
         @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) {
             boolean created = original.onCreateActionMode(mode, menu);
@@ -111,22 +123,61 @@ public final class SelectionActions {
         private boolean dispatch(ActionMode mode, MenuItem item) {
             Binding binding = bindings.get(item);
             if (destroyed || binding == null) return false;
-            String selection = selectedText(text);
-            int start = text.getSelectionStart(), end = text.getSelectionEnd();
-            String url = binding.translation ? null : binding.url == null ? uniqueLink(text) : binding.url;
+            String selection = text == null ? null : selectedText(text);
+            int start = text == null ? -1 : text.getSelectionStart(), end = text == null ? -1 : text.getSelectionEnd();
+            String url = binding.url;
             java.util.function.Consumer<SelectionTargets> action = current -> {
-                if (destroyed || current == null || !eligible(text, source) || bindings.get(item) != binding
-                        || start != text.getSelectionStart() || end != text.getSelectionEnd()
+                if (destroyed || current == null || !eligible(view, source) || bindings.get(item) != binding) return;
+                if (view instanceof WebView web) {
+                    if (point == null || point != SourceTouch.current(web)) { staleLink(mode, item); return; }
+                    point.resolveWeb(web, found -> {
+                        if (destroyed || bindings.get(item) != binding) return;
+                        if (found == null || !found.equals(webLink)) { staleLink(mode, item); return; }
+                        launch(current.browserIntent(found.url()), false);
+                    });
+                    return;
+                }
+                if (start != text.getSelectionStart() || end != text.getSelectionEnd()
                         || !Objects.equals(selection, selectedText(text))) return;
+                if (item.getItemId()==SCENE_ID && binding.added) {
+                    if (!Objects.equals(selection,binding.url) || selection==null) return;
+                    Intent share=new Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .setClassName(HostPolicy.MODULE_PACKAGE,HostPolicy.MODULE_PACKAGE+".links.ReceiveLinksActivity")
+                            .putExtra(Intent.EXTRA_TEXT,selection).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try { view.getContext().startActivity(share); }
+                    catch (RuntimeException unavailable) {
+                        Toast.makeText(view.getContext(),"选区识别暂不可用",Toast.LENGTH_SHORT).show();
+                    }
+                    return;
+                }
+                if (!binding.translation && !Objects.equals(url, binding.added ? selectedLink() : webUrl(item))) {
+                    if (binding.added) staleLink(mode, item);
+                    return;
+                }
                 Intent intent = binding.translation ? current.translationIntent(selection)
                         : current.browserIntent(url);
-                if (intent == null) { unavailable(binding.translation); return; }
-                try { text.getContext().startActivity(intent); }
-                catch (RuntimeException unavailable) { unavailable(binding.translation); }
+                launch(intent, binding.translation);
             };
             if (targets instanceof TargetSource reader) reader.withFresh(mode, action);
             else action.accept(get());
             return true;
+        }
+        private String selectedLink() {
+            return TextLinkHit.selected(text, point != null && point == SourceTouch.current(text) ? point : null);
+        }
+        private void staleLink(ActionMode mode, MenuItem item) {
+            webLink = null;
+            bindings.remove(item);
+            synchronized (OWNED) { OWNED.remove(item); }
+            Menu menu = mode.getMenu();
+            if (menu.findItem(BROWSER_ID) == item) menu.removeItem(BROWSER_ID);
+            mode.invalidate();
+            Toast.makeText(view.getContext(), "链接已失效，请重新长按", Toast.LENGTH_SHORT).show();
+        }
+        private void launch(Intent intent, boolean translation) {
+            if (intent == null) { unavailable(translation); return; }
+            try { view.getContext().startActivity(intent); }
+            catch (RuntimeException unavailable) { unavailable(translation); }
         }
         @Override public void onDestroyActionMode(ActionMode mode) {
             destroyed = true;
@@ -152,13 +203,32 @@ public final class SelectionActions {
             bindings.clear(); return changed;
         }
         private boolean apply(Menu menu) {
-            if (destroyed || !eligible(text, source)) return false;
+            if (destroyed || !eligible(view, source)) return false;
             SelectionTargets current = get();
             // A pending refresh must not reopen native listeners for actions already owned by this mode.
             if (current == null && targets instanceof TargetSource reader)
                 current = reader.refreshing() ? presented : get();
             if (current == null) { presented = null; return false; }
             presented = current;
+            if (view instanceof WebView web) {
+                if (!current.browserConfigured || point == null || point != SourceTouch.current(web)) return false;
+                if (!webRequested) {
+                    webRequested = true;
+                    point.resolveWeb(web, found -> {
+                        if (destroyed || found == null) return;
+                        webLink = found;
+                        web.post(() -> {
+                            ActionMode active = mode.get();
+                            if (!destroyed && active != null) active.invalidate();
+                        });
+                    });
+                }
+                if (webLink == null || menu.findItem(BROWSER_ID) != null) return false;
+                MenuItem item = menu.add(0, BROWSER_ID, 101, "");
+                bind(item, current, false, webLink.url(), true);
+                if (webLink.image() && current.hasBrowser()) item.setTitle("打开图片 · " + current.browserTitle);
+                return true;
+            }
             boolean translated = false, browsed = false;
             for (int i = 0; i < menu.size(); i++) {
                 MenuItem item = menu.getItem(i);
@@ -171,9 +241,24 @@ public final class SelectionActions {
             }
             if (current.translationConfigured && !translated && menu.findItem(TRANSLATION_ID) == null
                     && selectedText(text) != null) bind(menu.add(0, TRANSLATION_ID, 100, ""), current, true, null, true);
-            if (current.browserConfigured && !browsed && menu.findItem(BROWSER_ID) == null && uniqueLink(text) != null)
-                bind(menu.add(0, BROWSER_ID, 101, ""), current, false, null, true);
+            if (current.browserConfigured && !browsed && menu.findItem(BROWSER_ID) == null) {
+                String link = selectedLink();
+                if (link != null) bind(menu.add(0, BROWSER_ID, 101, ""), current, false, link, true);
+            }
+            String selected = selectedText(text);
+            if (selected != null && menu.findItem(SCENE_ID)==null && usefulSelection(selected)) {
+                MenuItem item=menu.add(0,SCENE_ID,102,"识别选区");
+                bindings.put(item,new Binding(false,selected,true,null,null));
+                synchronized (OWNED) { OWNED.put(item,new WeakReference<>(this)); }
+                item.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            }
             return !bindings.isEmpty();
+        }
+        private static boolean usefulSelection(String text) {
+            String lower=text.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("ed2k://|file|") || lower.contains("magnet:?") || lower.contains("提取码")) return true;
+            int first=lower.indexOf("http");
+            return first>=0 && lower.indexOf("http",first+4)>first;
         }
         private void bind(MenuItem item, SelectionTargets current, boolean translation, String url, boolean added) {
             bindings.put(item, new Binding(translation, url, added, item.getTitle(), item.getIcon()));
@@ -181,11 +266,11 @@ public final class SelectionActions {
             boolean available = translation ? current.hasTranslation() : current.hasBrowser();
             item.setTitle(available ? translation ? current.translationTitle : current.browserTitle
                     : translation ? "翻译应用不可用" : "浏览器不可用");
-            if (available) item.setIcon(new BitmapDrawable(text.getResources(), translation ? current.translationIcon : current.browserIcon));
+            if (available) item.setIcon(new BitmapDrawable(view.getResources(), translation ? current.translationIcon : current.browserIcon));
             if (added) item.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
         }
         private void unavailable(boolean translation) {
-            Toast.makeText(text.getContext(), translation ? "所选翻译应用不可用，请在模块中重新选择" : "所选浏览器不可用，请在模块中重新选择", Toast.LENGTH_SHORT).show();
+            Toast.makeText(view.getContext(), translation ? "所选翻译应用不可用，请在模块中重新选择" : "所选浏览器不可用，请在模块中重新选择", Toast.LENGTH_SHORT).show();
         }
         private void unregister() {
             synchronized (OWNED) {
@@ -221,17 +306,5 @@ public final class SelectionActions {
         if (start < 0 || end < 0 || start == end || Math.max(start, end) > value.length()) return null;
         String selected = value.subSequence(Math.min(start, end), Math.max(start, end)).toString();
         return selected.isBlank() || selected.length() > 32768 ? null : selected;
-    }
-    private static String uniqueLink(TextView text) {
-        String selected = selectedText(text);
-        if (selected == null) return null;
-        LinkedHashSet<String> urls = new LinkedHashSet<>();
-        String literal = selected.strip(); if (RouteLink.validHttp(literal)) urls.add(literal);
-        CharSequence value = text.getText(); int start = Math.min(text.getSelectionStart(), text.getSelectionEnd());
-        int end = Math.max(text.getSelectionStart(), text.getSelectionEnd());
-        if (value instanceof Spanned spans) for (URLSpan span : spans.getSpans(start, end, URLSpan.class)) {
-            if (spans.getSpanStart(span) < end && spans.getSpanEnd(span) > start && RouteLink.validHttp(span.getURL())) urls.add(span.getURL());
-        }
-        return urls.size() == 1 ? urls.iterator().next() : null;
     }
 }

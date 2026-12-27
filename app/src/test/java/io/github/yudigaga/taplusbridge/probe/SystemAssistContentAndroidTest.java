@@ -48,6 +48,7 @@ public final class SystemAssistContentAndroidTest {
     private boolean windowValid = true;
     private SystemAssistContent.Result supplied = new SystemAssistContent.Result("real selected text", List.of());
     private AssistContentExtractor.EmptyReason suppliedReason;
+    private android.os.ResultReceiver suppliedPoint;
     private int extracted;
     private Runnable duringExtract = () -> {};
     private long down, began;
@@ -78,7 +79,7 @@ public final class SystemAssistContentAndroidTest {
                 (structure, picked) -> {
                     extracted++;
                     duringExtract.run();
-                    return new AssistContentExtractor.Extraction(supplied, suppliedReason);
+                    return new AssistContentExtractor.Extraction(supplied, suppliedReason, suppliedPoint);
                 },
                 reader, logs::add, physical);
         down = SystemClock.uptimeMillis(); began = SystemClock.elapsedRealtime();
@@ -95,6 +96,46 @@ public final class SystemAssistContentAndroidTest {
         assertTrue(lookups[0] > 0);
         assertFalse(optional.pending(target, config, began));
         assertEquals(SystemAssistContent.Result.EMPTY, optional.read(target, config, began));
+    }
+
+    @Test @Config(shadows = io.github.yudigaga.taplusbridge.selection.ParcelReceiverShadow.class)
+    public void aVerifiedSourceCanPromoteOneExactAddressForThisGestureOnly() {
+        String first = "https://left.example/", second = "https://right.example/";
+        supplied = new SystemAssistContent.Result("contents", List.of(first, second));
+        AtomicReference<android.os.ResultReceiver> pending = new AtomicReference<>();
+        suppliedPoint = new android.os.ResultReceiver(null) {
+            @Override protected void onReceiveResult(int code, Bundle request) {
+                assertEquals(SOURCE, request.getString("source"));
+                assertEquals(down, request.getLong("down"));
+                assertEquals(1, request.getInt("device"));
+                pending.set(request.getParcelable("reply"));
+            }
+        };
+        arm(); advance(500); replies.get(0).accept(data(SOURCE, ACTIVITY)); reader.run();
+        assertNotNull(pending.get());
+        Bundle match = new Bundle(); match.putString("url", second);
+        try {
+            org.robolectric.shadows.ShadowBinder.setCallingUid(target.uid + 1);
+            pending.get().send(1, match); advance(0);
+            assertTrue(assist.pending(target, config, began));
+            org.robolectric.shadows.ShadowBinder.setCallingUid(target.uid);
+            pending.get().send(1, match); advance(0);
+            var result = assist.read(target, config, began);
+            assertTrue(result.directHit());
+            assertEquals(List.of(second, first), result.structuredLinks());
+            assertEquals("contents", result.text());
+            assertTrue(logs.stream().noneMatch(log -> log.contains("https://")));
+        } finally { org.robolectric.shadows.ShadowBinder.setCallingUid(android.os.Process.myUid()); }
+    }
+
+    @Test public void pointTimeoutKeepsTheCurrentAssistCandidatesWithoutPromotingAny() {
+        supplied = new SystemAssistContent.Result("contents", List.of("https://only.example/"));
+        suppliedPoint = new android.os.ResultReceiver(null);
+        arm(); advance(500); replies.get(0).accept(data(SOURCE, ACTIVITY)); reader.run();
+        assertTrue(assist.pending(target, config, began));
+        advance(500);
+        assertEquals(supplied, assist.read(target, config, began));
+        assertFalse(assist.read(target, config, began).directHit());
     }
 
     @Test public void disabledAssistChannelNeverRequestsStructureAndRevokesPreviouslyCollectedContent() {

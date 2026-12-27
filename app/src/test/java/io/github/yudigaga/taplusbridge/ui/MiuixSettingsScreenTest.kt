@@ -635,6 +635,28 @@ class MiuixSettingsScreenTest {
         }
     }
 
+    @Test fun cleanupTrialUsesTheDraftAndExplainsExclusionsWithoutSaving() {
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.behavior").performClick()
+        compose.onNodeWithTag("rules.cleanup").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.rules").performScrollTo().performTextReplacement("article.example extra")
+        compose.onNodeWithTag("cleanup.url").performScrollTo()
+            .performTextReplacement("https://article.example/p?extra=abc&pwd=123")
+        compose.onNodeWithTag("cleanup.try").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.removed").assertTextContains("extra", substring = true)
+        compose.onNodeWithTag("cleanup.result").assertTextContains("https://article.example/p?pwd=123")
+        compose.onNodeWithTag("cleanup.exceptions").performScrollTo().performTextReplacement("article.example")
+        compose.onNodeWithTag("cleanup.result").assertDoesNotExist()
+        compose.onNodeWithTag("cleanup.try").performScrollTo().performClick()
+        compose.onNodeWithTag("cleanup.reason").assertTextContains("例外", substring = true)
+        compose.onNodeWithTag("cleanup.cancel").performClick()
+        compose.runOnIdle {
+            val cleanup = ConfigStore(compose.activity).queryCleanup()
+            assertEquals("", cleanup.editorText())
+            assertEquals("", cleanup.exceptionsText())
+        }
+    }
+
     @Test fun cleanupEditorValidatesBeforeSavingAndCanCancelWithoutChanges() {
         compose.onNodeWithTag("nav.rules").performClick()
         compose.onNodeWithTag("rules.behavior").performClick()
@@ -843,6 +865,30 @@ class MiuixSettingsScreenTest {
             val saved = ConfigStore(compose.activity).getDragSettings()
             assertTrue(saved.enabled); assertEquals(2_050, saved.dragDelayMillis)
         }
+    }
+
+    @Test fun perAppDirectionAndResetDoNotReplaceTheGlobalGesture() {
+        compose.onNodeWithTag("nav.apps").performClick()
+        scopeNode("source_scope.policies").performClick()
+        compose.onNodeWithTag("policy.search").performTextReplacement("com.tencent.mm")
+        val entry = "policy.app.com.tencent.mm"
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag(entry).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(entry).performClick()
+        compose.onNodeWithTag("policy.list").performScrollToNode(hasTestTag("policy.direction.up"))
+        compose.onNodeWithTag("policy.direction.up").performClick()
+        compose.onNodeWithTag("policy.actions").performScrollToNode(hasTestTag("policy.action.copy_clean"))
+        compose.onNodeWithTag("policy.action.copy_clean").performClick()
+        compose.onNodeWithTag("policy.save").performClick()
+        compose.runOnIdle {
+            val config = ConfigStore(compose.activity)
+            assertEquals("copy_clean",config.getDragSettings("com.tencent.mm").up)
+            assertEquals("portal",config.getDragSettings().up)
+        }
+        compose.onNodeWithTag(entry).performClick()
+        compose.onNodeWithTag("policy.list").performScrollToNode(hasTestTag("policy.reset"))
+        compose.onNodeWithTag("policy.reset").performClick()
+        compose.onNodeWithTag("policy.save").performClick()
+        compose.runOnIdle { assertTrue(ConfigStore(compose.activity).appPolicies().packages().isEmpty()) }
     }
 
     @Test fun appPolicySavesOnlyExplicitChoicesAndPreservesScopeAndGlobalTiming() {
@@ -1109,6 +1155,7 @@ class MiuixSettingsScreenTest {
         compose.onNodeWithTag("editor.host").performTextInput("reader.example")
         compose.onNodeWithTag("editor.save").performClick()
         compose.onNodeWithTag("rule.row.reader.example.$target").assertDoesNotExist()
+        compose.onNodeWithTag("rules.list").performScrollToNode(hasTestTag("rule.delete.$target"))
         compose.onNodeWithTag("rule.delete.$target").performScrollTo().assertIsDisplayed().performClick()
         compose.onNodeWithText("确定").performClick()
         compose.onNodeWithTag("rule.target.$target").assertDoesNotExist()
@@ -1125,6 +1172,8 @@ class MiuixSettingsScreenTest {
         }
         compose.onNodeWithTag("nav.rules").performClick()
         compose.onNodeWithTag("rules.search").performTextInput("reader.example")
+        val list = compose.onNodeWithTag("rules.list")
+        list.performScrollToNode(hasTestTag("rule.delete.$target"))
         val delete = compose.onNodeWithTag("rule.delete.$target")
         delete.performScrollTo().assertIsDisplayed()
         capture("rule-delete")
@@ -1133,9 +1182,11 @@ class MiuixSettingsScreenTest {
         capture("rule-delete-confirm")
         compose.onNodeWithText("取消").performClick()
         compose.runOnIdle { assertEquals(3, RuleRepository(compose.activity).manualRules().size) }
+        list.performScrollToNode(hasTestTag("rule.delete.$target"))
         delete.performScrollTo().performClick()
         compose.onNodeWithText("确定").performClick()
         compose.onNodeWithTag("rule.target.$target").assertDoesNotExist()
+        list.performScrollToNode(hasTestTag("rule.row.reader.example.com.coolapk.market"))
         compose.onNodeWithTag("rule.row.reader.example.com.coolapk.market").assertExists()
         compose.runOnIdle {
             val store = RuleRepository(compose.activity)
@@ -1165,6 +1216,47 @@ class MiuixSettingsScreenTest {
             assertEquals(32, store.onlineRules().size)
             assertTrue(target in store.disabledTargets())
         }
+    }
+
+    @Test fun scenarioBenchRunsFixturesAndLetsTheUserInspectOneMessage() {
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.lab").performScrollTo().performClick()
+        compose.onNodeWithTag("tools.samples").performScrollTo().performClick()
+        compose.onNodeWithTag("scene.run").performClick()
+        compose.waitUntil(20000) { compose.onAllNodesWithTag("scene.stats").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("scene.stats").assertTextContains("240 / 240", substring=true)
+        capture("scene-lab")
+        compose.onNodeWithTag("scene.samples").performScrollToNode(hasText("网盘与密码"))
+        compose.onNodeWithText("网盘与密码").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("tools.list").performScrollToNode(hasTestTag("scene.card.CLOUD"))
+        compose.onAllNodesWithTag("scene.card.CLOUD").onFirst().assertIsDisplayed()
+        capture("scene-cloud")
+        compose.onNodeWithTag("tools.close").performClick()
+    }
+
+    @Test fun linkLabTestsMultipleAddressesAndSavesOnlyTheChosenDomain() {
+        compose.onNodeWithTag("nav.rules").performClick()
+        compose.onNodeWithTag("rules.lab").performScrollTo().performClick()
+        compose.onNodeWithTag("tools.input").performTextReplacement("https://demo.example/read?x=1&utm_source=feed\nhttps://other.example/page")
+        compose.onNodeWithTag("tools.inspect").performScrollTo().performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("tools.item.0").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("tools.item.0").performScrollTo().performClick()
+        compose.onNodeWithTag("tools.cleaned").assertTextContains("https://demo.example/read?x=1")
+        compose.onNodeWithTag("tools.list").performScrollToNode(hasTestTag("tools.add"))
+        compose.onNodeWithTag("tools.add").performClick()
+        compose.onNodeWithTag("picker.search").performTextInput("com.coolapk.market")
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("picker.com.coolapk.market").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("picker.com.coolapk.market").performClick()
+        compose.runOnIdle { assertTrue(RuleRepository(compose.activity).manualRules().isEmpty()) }
+        compose.onNodeWithTag("tools.save").performClick()
+        compose.runOnIdle {
+            val saved = RuleRepository(compose.activity).manualRules().single()
+            assertEquals("demo.example",saved.host)
+            assertEquals("com.coolapk.market",saved.targetPackage)
+            assertEquals("*", saved.sourcePackage)
+        }
+        compose.onNodeWithTag("tools.close").performClick()
     }
 
     @Test fun ruleEditorSavesSourceAndUsesSameMatcherAsOpening() {

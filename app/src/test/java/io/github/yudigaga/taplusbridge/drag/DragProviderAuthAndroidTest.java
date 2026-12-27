@@ -165,7 +165,7 @@ public final class DragProviderAuthAndroidTest {
                 new java.util.ArrayList<>(List.of("javascript:alert(1)")),
                 new java.util.ArrayList<>(List.of("https://example.com/%0Ainjected")),
                 new java.util.ArrayList<>(List.of("https://example.com/" + "x".repeat(8192))),
-                new java.util.ArrayList<>(java.util.Collections.nCopies(65, "https://example.com")))) {
+                new java.util.ArrayList<>(java.util.Collections.nCopies(io.github.yudigaga.taplusbridge.recognition.LinkExtractor.MAX_RESULTS + 1, "https://example.com")))) {
             Bundle invalid = completion(token); invalid.putSerializable("links", (java.io.Serializable) malformed);
             assertEquals("invalid_request", provider.call("drag_complete", null, invalid).getString("reason"));
         }

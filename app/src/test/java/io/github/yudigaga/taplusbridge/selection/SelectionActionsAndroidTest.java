@@ -43,7 +43,7 @@ public final class SelectionActionsAndroidTest {
     private RecordingCallback original;
     private Mode mode;
     @Before public void setUp() {
-        activity = Robolectric.buildActivity(Activity.class).setup().get();
+        activity = Robolectric.buildActivity(Activity.class).setup().windowFocusChanged(true).get();
         context = new RecordingContext(activity);
         text = new TextView(context); text.setTextIsSelectable(true); selected("Hello world", 0, 5);
         original = new RecordingCallback(); mode = new Mode(new PopupMenu(context, text).getMenu());
@@ -101,12 +101,144 @@ public final class SelectionActionsAndroidTest {
         assertEquals(url, text.getText().toString());
         assertEquals(url, targets().browserIntent(url).getDataString());
     }
+    @Test public void projectedExceptionsProtectSubdomainsWithoutSendingRuleText() {
+        Bundle data = projection();
+        SelectionCleanup.writeTo(data, io.github.yudigaga.taplusbridge.config.QueryCleanup.fromEditor(
+                true, "other.example custom", "private.example"));
+        byte[] projection = data.getByteArray("browser_cleanup");
+        assertEquals(64, projection.length);
+        assertFalse(new String(projection, java.nio.charset.StandardCharsets.ISO_8859_1).contains("example"));
+        SelectionTargets targets = SelectionTargets.parse(data);
+        String original = "https://m.private.example/page?utm_source=feed";
+        assertEquals(original, targets.browserIntent(original).getDataString());
+        assertEquals("https://other.example/page", targets.browserIntent(
+                "https://other.example/page?utm_source=feed&custom=keep").getDataString());
+    }
     @Test public void ordinaryWordsAndUnknownClickableSpansNeverBecomeBrowserActions() {
         SpannableString words = new SpannableString("ordinary words");
         words.setSpan(new ClickableSpan() { @Override public void onClick(View view) { fail("Unknown span ran"); } }, 0, words.length(), 0);
         selected(words, 0, words.length());
         ActionMode.Callback wrapped = wrap(targets()); wrapped.onCreateActionMode(mode, mode.menu);
         assertEquals(1, mode.menu.size()); assertEquals("Translator", mode.menu.getItem(0).getTitle());
+    }
+    @Test public void selectedDownloadsAreSharedOnlyAfterTappingTheExplicitAction() {
+        String part = "ed2k://|file|中文 one.zip|100|0123456789abcdef0123456789abcdef|/\n"
+                + "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        selected(part + "\n未选中 https://ignore.example", 0, part.length());
+        ActionMode.Callback wrapped=wrap(targets());
+        wrapped.onCreateActionMode(mode,mode.menu);
+        MenuItem tools=null;
+        for(int i=0;i<mode.menu.size();i++) if("识别选区".contentEquals(mode.menu.getItem(i).getTitle())) tools=mode.menu.getItem(i);
+        assertNotNull(tools);
+        assertEquals(0,context.starts);
+        assertTrue(wrapped.onActionItemClicked(mode,tools));
+        assertEquals(Intent.ACTION_SEND,context.last.getAction());
+        assertEquals(part,context.last.getStringExtra(Intent.EXTRA_TEXT));
+        assertEquals("io.github.yudigaga.taplusbridge",context.last.getComponent().getPackageName());
+        selected("another selection",0,17);
+        assertTrue(wrapped.onActionItemClicked(mode,tools));
+        assertEquals(1,context.starts);
+    }
+
+    @Test public void oneInlineAddressWithinTheSelectionAddsAWebActionWithoutNeighboringUrls() {
+        String passage = "see https://selected.example/a?q=%2F now";
+        selected(passage + " https://other.example/b", 0, passage.length());
+        ActionMode.Callback wrapped = wrap(targets()); wrapped.onCreateActionMode(mode, mode.menu);
+        assertEquals(2, mode.menu.size());
+        assertTrue(wrapped.onActionItemClicked(mode, mode.menu.getItem(1)));
+        assertEquals("https://selected.example/a?q=%2F", context.last.getDataString());
+    }
+    @Test public void bindingCannotFollowARecycledRowWithSameLabelAndDifferentSpan() {
+        SpannableString old = new SpannableString("link");
+        old.setSpan(new URLSpan("https://first.example/"), 0, 4, 0); selected(old, 0, 4);
+        ActionMode.Callback wrapped = wrap(targets()); wrapped.onCreateActionMode(mode, mode.menu);
+        SpannableString newer = new SpannableString("link");
+        newer.setSpan(new URLSpan("https://other.example/"), 0, 4, 0); selected(newer, 0, 4);
+        assertTrue(wrapped.onActionItemClicked(mode, mode.menu.getItem(1)));
+        assertEquals(0, context.starts);
+    }
+    @Test public void selectingJustThePrefixOfALongerUrlCannotInventANewAddress() {
+        String prefix = "https://only.example/a";
+        selected(prefix + "bc?ref=value", 0, prefix.length());
+        ActionMode.Callback wrapped = wrap(targets()); wrapped.onCreateActionMode(mode, mode.menu);
+        assertEquals(1, mode.menu.size());
+    }
+    @Test @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void anActualTouchWithinTheSelectionDistinguishesTwoIdenticalLabels() {
+        SpannableString linked = new SpannableString("link    link");
+        linked.setSpan(new URLSpan("https://left.example/"), 0, 4, 0);
+        linked.setSpan(new URLSpan("https://right.example/"), 8, 12, 0);
+        selected(linked, 0, 12);
+        activity.setContentView(text);
+        text.setPadding(10, 15, 20, 0);
+        text.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(90, View.MeasureSpec.EXACTLY));
+        text.layout(0, 0, 400, 90);
+        int[] pos = new int[2]; text.getLocationOnScreen(pos);
+        float x = text.getTotalPaddingLeft() + text.getLayout().getPrimaryHorizontal(9) + 0.5f;
+        float y = text.getTotalPaddingTop() + text.getLayout().getLineBottom(0) / 2f;
+        long now = android.os.SystemClock.uptimeMillis();
+        var event = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN,
+                pos[0] + x, pos[1] + y, 1);
+        event.offsetLocation(-pos[0], -pos[1]);
+        event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        SourceTouch.observe(text, event, SOURCE);
+        event.recycle();
+        ActionMode.Callback wrapped = wrap(targets()); wrapped.onCreateActionMode(mode, mode.menu);
+        assertEquals(2, mode.menu.size());
+        MenuItem hit = mode.menu.getItem(1);
+        assertTrue(wrapped.onActionItemClicked(mode, hit));
+        assertEquals("https://right.example/", context.last.getDataString());
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(4));
+        assertTrue(wrapped.onActionItemClicked(mode, hit));
+        assertEquals(1, context.starts);
+        assertNull(mode.menu.findItem(hit.getItemId()));
+        assertEquals("链接已失效，请重新长按", org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
+    }
+    @Test public void lockedSourceKeepsItsNativeActions() {
+        var manager = activity.getSystemService(android.app.KeyguardManager.class);
+        org.robolectric.shadows.ShadowKeyguardManager shadow = Shadow.extract(manager);
+        shadow.setKeyguardLocked(true);
+        try { assertSame(original, wrap(targets())); }
+        finally { shadow.setKeyguardLocked(false); }
+    }
+    @Test public void currentWebImageIsLabeledAndOnlyAnExplicitClickOpensTheConfiguredBrowser() {
+        verifyWebMenu(false);
+    }
+    @Test public void expiredWebPointRemovesOnlyTheStaleActionAndPromptsForANewPress() {
+        verifyWebMenu(true);
+    }
+    private void verifyWebMenu(boolean expire) {
+        var web = new SourceTouchAndroidTest.FakeWeb(context);
+        activity.setContentView(web, new android.widget.FrameLayout.LayoutParams(600, 160));
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        web.layout(0, 0, 600, 160);
+        web.applyFrame();
+        web.hit(android.webkit.WebView.HitTestResult.IMAGE_TYPE, "https://cdn.example/image.jpg");
+        int[] pos = new int[2]; web.getLocationOnScreen(pos);
+        long now = android.os.SystemClock.uptimeMillis();
+        var event = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN,
+                pos[0] + 30, pos[1] + 40, 0);
+        event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        event.offsetLocation(-pos[0], -pos[1]);
+        SourceTouch.observe(web, event, SOURCE);
+        event.recycle();
+        var wrapped = SelectionActions.wrap(web, original, ActionMode.TYPE_FLOATING, SOURCE, SelectionActionsAndroidTest::targets);
+        wrapped.onCreateActionMode(mode, mode.menu);
+        assertEquals(1, mode.menu.size());
+        MenuItem open = mode.menu.getItem(0);
+        assertTrue(open.getTitle().toString().contains("打开图片"));
+        assertEquals(0, context.starts);
+        assertTrue(wrapped.onActionItemClicked(mode, open));
+        assertEquals("https://cdn.example/image.jpg", context.last.getDataString());
+        MenuItem nativeCopy = mode.menu.add(0, android.R.id.copy, 0, "Copy");
+        if (expire) org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(4));
+        else web.hit(android.webkit.WebView.HitTestResult.IMAGE_TYPE, "https://cdn.example/recycled.jpg");
+        assertTrue(wrapped.onActionItemClicked(mode, open));
+        assertEquals(1, context.starts);
+        assertNull(mode.menu.findItem(open.getItemId()));
+        assertSame(nativeCopy, mode.menu.findItem(android.R.id.copy));
+        assertEquals("链接已失效，请重新长按", org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
     }
     @Test public void uniqueUrlSpanAddsBrowserButAmbiguousLinksDoNot() {
         SpannableString linked = new SpannableString("click here"); linked.setSpan(new URLSpan("https://example.com/"), 0, 5, 0);

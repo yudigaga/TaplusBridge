@@ -30,6 +30,20 @@ public final class DragSettingsAndroidTest {
         assertEquals(DragSettings.DEFAULT_DRAG_DELAY, settings.dragDelayMillis);
     }
 
+    @Test public void fourLinkActionsSurviveStorageAndRetainDistinctPreviewLabels() {
+        DragSettings settings = new DragSettings(true, "copy_original", "copy_clean", "share_clean", "open_other",
+                false, List.of());
+        DragSettings restored = DragSettings.parse(settings.toJson());
+        var labels = new java.util.HashSet<String>();
+        for (String direction : DragSettings.DIRECTIONS) {
+            String action = restored.action(direction);
+            assertEquals(settings.action(direction), action);
+            labels.add(io.github.yudigaga.taplusbridge.drag.RainbowDragView.label(action));
+        }
+        assertEquals(4, labels.size());
+        assertFalse(labels.contains("未设置"));
+    }
+
     @Test public void wholeConfigurationPersistsWithoutChangingOtherFeatures() {
         ConfigStore config = new ConfigStore(app);
         config.setLensEnabled(false);

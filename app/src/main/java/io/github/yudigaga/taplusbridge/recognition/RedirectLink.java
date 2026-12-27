@@ -16,6 +16,7 @@ public final class RedirectLink {
     public static final int MAX_LENGTH = 16 * 1024;
     private static final Set<String> PATHS = Set.of("redirect", "link", "go", "jump", "out");
     private static final Set<String> PARAMETERS = Set.of("url", "target", "redirect_url", "destination", "redirect_uri");
+    private static final Set<String> LINK_HOSTS = Set.of("link.zhihu.com", "link.csdn.net", "link.juejin.cn");
     private RedirectLink() { }
 
     /** Invalid outer links and ambiguous targets fail; unrecognized or malformed wrappers stay whole. */
@@ -26,32 +27,49 @@ public final class RedirectLink {
         for (int depth = 0; depth <= 2; depth++) {
             if (!seen.add(current)) return original;
             URI address = URI.create(current);
-            String path = address.getRawPath();
-            if (path == null) return current;
-            while (path.endsWith("/")) path = path.substring(0, path.length() - 1);
-            if (!PATHS.contains(path.substring(path.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT))
-                    || address.getRawQuery() == null) return current;
-            String rawTarget = null;
-            int targets = 0;
-            String[] fields = address.getRawQuery().split("&", -1);
-            if (fields.length > 64) return original;
-            try {
-                for (String field : fields) {
-                    int equals = field.indexOf('=');
-                    String key = decode(equals < 0 ? field : field.substring(0, equals)).toLowerCase(Locale.ROOT);
-                    if (!PARAMETERS.contains(key)) continue;
-                    if (++targets > 1) return null;
-                    rawTarget = equals < 0 ? "" : field.substring(equals + 1);
-                }
-            } catch (IllegalArgumentException malformed) { return original; }
-            if (targets == 0) return current;
-            String target;
-            try { target = decode(rawTarget); }
-            catch (IllegalArgumentException malformed) { return original; }
-            if (!validInput(target) || depth == 2) return original;
-            current = target;
+            Target result = target(address, false);
+            if (result.status == Status.DIRECT) return current;
+            if (result.status == Status.AMBIGUOUS) return null;
+            if (result.status == Status.INVALID || depth == 2) return original;
+            current = result.url;
         }
         return original;
+    }
+
+    public enum Status { DIRECT, VALID, INVALID, AMBIGUOUS }
+    public record Target(Status status, String url, String field) {}
+    private static final Target DIRECT = new Target(Status.DIRECT, null, null);
+    private static final Target INVALID = new Target(Status.INVALID, null, null);
+
+    public static Target inspect(URI address) { return target(address, true); }
+
+    private static Target target(URI address, boolean includeSites) {
+        String path = address.getRawPath();
+        if (path == null || address.getRawQuery() == null) return DIRECT;
+        while (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        Set<String> parameters = PARAMETERS;
+        if (!PATHS.contains(path.substring(path.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT))) {
+            if (!includeSites) return DIRECT;
+            String host = address.getHost().toLowerCase(Locale.ROOT);
+            if (path.isEmpty() && LINK_HOSTS.contains(host)) parameters = Set.of("target");
+            else if ("/sinaurl".equals(path) && "weibo.cn".equals(host)) parameters = Set.of("u");
+            else return DIRECT;
+        }
+        String rawTarget = null;
+        String[] fields = address.getRawQuery().split("&", -1);
+        if (fields.length > 64) return INVALID;
+        try {
+            for (String field : fields) {
+                int equals = field.indexOf('=');
+                String key = decode(equals < 0 ? field : field.substring(0, equals)).toLowerCase(Locale.ROOT);
+                if (!parameters.contains(key)) continue;
+                if (rawTarget != null) return new Target(Status.AMBIGUOUS, null, null);
+                rawTarget = field;
+            }
+            if (rawTarget == null) return DIRECT;
+            String decoded = decode(rawTarget.substring(rawTarget.indexOf('=') + 1));
+            return validInput(decoded) ? new Target(Status.VALID, decoded, rawTarget) : INVALID;
+        } catch (IllegalArgumentException malformed) { return INVALID; }
     }
 
     /** Percent decoding is strict UTF-8 and deliberately does not reinterpret literal plus signs. */

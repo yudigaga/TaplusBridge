@@ -130,7 +130,13 @@ public final class SettingsBackup {
                     QueryCleanup.parse(root.getJSONObject("cleanup").toString()),
                     RuleJsonCodec.decode(root.getJSONArray("manual").toString()), disabled, browser, portable);
             // Reject fields discarded or coerced by permissive platform JSON readers.
-            if (!JsonParser.parseString(json).equals(JsonParser.parseString(data.encode()))) throw new IllegalArgumentException();
+            var checked = JsonParser.parseString(json).getAsJsonObject();
+            if (root.getJSONObject("cleanup").getInt("schema") == 1) {
+                var legacy = checked.getAsJsonObject("cleanup");
+                legacy.addProperty("schema", 2);
+                legacy.addProperty("exceptions", "");
+            }
+            if (!checked.equals(JsonParser.parseString(data.encode()))) throw new IllegalArgumentException();
             rules.validateRestore(data.manual, data.disabled);
             return data;
         } catch (JSONException | RuntimeException invalid) {

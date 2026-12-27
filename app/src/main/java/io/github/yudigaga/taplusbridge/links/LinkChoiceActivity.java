@@ -31,7 +31,7 @@ import java.util.Map;
 /** Link choices use recognition policy directly and never require the long-press drag switch. */
 public final class LinkChoiceActivity extends ComponentActivity {
     private static final long SESSION_TTL = 5 * 60_000L;
-    private enum Step { ROOT, WEBSITES, GROUPS, SELECT, COPY }
+    private enum Step { ROOT, WEBSITES, GROUPS, SELECT, BATCHES, COPY }
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable expire = () -> failure("等待超时，请重新识别。");
     private Session session;
@@ -59,6 +59,7 @@ public final class LinkChoiceActivity extends ComponentActivity {
         Routing routing;
         List<String> selected = List.of();
         String target, copyTitle;
+        DownloadBatches batches;
         boolean closed, offerOriginal, keepOriginal;
         Session(Bundle request) {
             links = LinkChoiceRequests.normalize(request.get("links")); source = request.getString("source");
@@ -82,17 +83,26 @@ public final class LinkChoiceActivity extends ComponentActivity {
             case WEBSITES -> websites(session.websites);
             case GROUPS -> showGroups();
             case SELECT -> selectDownloads(session.groups.get(session.target), session.target);
+            case BATCHES -> confirmBatch();
             case COPY -> showCopy();
         }
     }
     @Override protected void onDestroy() {
         main.removeCallbacks(expire);
+        if (!isChangingConfigurations() && session != null && session.batches != null) session.batches.close();
         super.onDestroy();
     }
     @Override public Object onRetainCustomNonConfigurationInstance() { return session; }
     @Override protected void onResume() {
         super.onResume();
-        if (session != null && !session.closed && !current()) failure("配置已更改或等待超时，请重新识别。");
+        if (session == null || session.closed) return;
+        if (!current()) failure("配置已更改或等待超时，请重新识别。");
+        else if (session.batches != null && session.batches.returned()) confirmBatch();
+    }
+    @SuppressWarnings("deprecation")
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (session != null && session.batches != null) session.batches.result(requestCode, resultCode);
     }
     @Override public void finish() { if (session != null) session.closed = true; super.finish(); }
 
@@ -124,15 +134,17 @@ public final class LinkChoiceActivity extends ComponentActivity {
         if (session.webLabels.isEmpty()) {
             session.routing = Routing.read(this);
             String browser = session.shared ? new BrowserStore(this).selectedPackage() : "";
+            BrowserApps browsers = new BrowserApps(this);
             Map<String, String> names = new LinkedHashMap<>();
             for (String link : links) {
                 var result = session.routing.plan(this, singleRequest(link));
                 String target = result.plan() == null ? "" : result.plan().targetPackage();
                 String cleaned = session.routing.cleanup().clean(link);
                 if ("no_match".equals(result.reason()) && !browser.isEmpty()
-                        && BrowserApps.viewIntent(this, cleaned, browser) != null) target = browser;
+                        && browsers.viewIntent(cleaned, browser) != null) target = browser;
                 session.webTargets.add(target);
-                session.webLabels.add(link + "\n" + (target.isEmpty() ? "未匹配到唯一规则" : names.computeIfAbsent(target, this::appLabel)));
+                String missing = "no_match".equals(result.reason()) && browser.isEmpty() ? "未匹配规则，可新建规则" : "未匹配到唯一规则";
+                session.webLabels.add(link + "\n" + (target.isEmpty() ? missing : names.computeIfAbsent(target, this::appLabel)));
                 if (!link.equals(cleaned)) session.offerOriginal = true;
             }
         }
@@ -165,13 +177,14 @@ public final class LinkChoiceActivity extends ComponentActivity {
     private void selectDownloads(List<String> links, String target) {
         if (!authorize()) return;
         session.step = Step.SELECT;
+        session.batches = null;
         session.target = target;
         boolean[] checks = session.checks.computeIfAbsent(target, key -> {
             boolean[] initial = new boolean[links.size()];
             java.util.Arrays.fill(initial, true);
             return initial;
         });
-        DragMenuUi.showLinkSelection(this, "默认全选，可取消不需要的项目。目标：" + (target.isEmpty() ? "未匹配到唯一规则" : appLabel(target)),
+        DragMenuUi.showLinkSelection(this, target.isEmpty() ? "未匹配到唯一规则" : "目标应用为“" + appLabel(target) + "”",
                 links, checks, checked -> {
                     ArrayList<String> selected = new ArrayList<>();
                     for (int i = 0; i < checked.length; i++) if (checked[i]) selected.add(links.get(i));
@@ -186,31 +199,68 @@ public final class LinkChoiceActivity extends ComponentActivity {
             if (!authorize()) return;
             session.copyTitle = "当前目标没有已验证的批量入口";
             showCopy();
-        } else openBatch();
+            return;
+        }
+        DownloadBatches batches = new DownloadBatches(session.selected, session.target);
+        if (!batches.multiple()) { openBatch(); return; }
+        if (!authorize()) return;
+        session.batches = batches;
+        session.step = Step.BATCHES;
+        confirmBatch();
+    }
+    private void confirmBatch() {
+        session.batches.confirm(this, this::openBatch,
+                () -> selectDownloads(session.groups.get(session.target), session.target),
+                remaining -> { session.selected = remaining; copySelected(); });
     }
     private void showCopy() {
         session.step = Step.COPY;
-        DragMenuUi.showActions(this, session.copyTitle, List.of("复制已选链接\n共 " + session.selected.size() + " 条，保留完整内容", "返回链接选择"),
-                index -> { if (index == 0) copySelected(); else root(); });
+        List<String> actions = new ArrayList<>(List.of("复制已选链接\n共 " + session.selected.size() + " 条，保留完整内容", "返回链接选择"));
+        Map<String, String> unmatched = new LinkedHashMap<>();
+        if (session.target.isEmpty()) for (String link : session.selected) {
+            String key = RouteLink.ruleKey(link);
+            if (!unmatched.containsKey(key) && "no_match".equals(session.routing.plan(this, singleRequest(link)).reason())) {
+                unmatched.put(key, link);
+                actions.add("新建" + ("ed2k:".equals(key) ? " ed2k " : "磁力") + "规则");
+            }
+        }
+        List<String> examples = List.copyOf(unmatched.values());
+        DragMenuUi.showActions(this, session.copyTitle, actions, index -> {
+            if (index == 0) copySelected();
+            else if (index == 1) root();
+            else openTools(examples.get(index - 2));
+        });
     }
     private void openBatch() {
         Bundle request = batchRequest();
         LaunchPlanner.Plan plan = session.routing.plan(this, request).plan();
         if (plan == null) {
             if (!authorize()) return;
-            session.copyTitle = String.join("\n", session.selected).length() > BatchLinks.MAX_CHARS
-                    ? "已选链接超过 24 Ki 字符，请分批添加" : "本组链接无法一次交付";
+            if (session.batches != null) {
+                session.selected = session.batches.remaining();
+                session.groups.put(session.target, session.selected);
+                session.checks.remove(session.target);
+                session.batches = null;
+            }
+            session.copyTitle = "本组链接暂时无法交付";
             showCopy();
             return;
         }
         if (!plan.targetPackage().equals(session.target)) { failure("规则已不可用，请重新识别。"); return; }
         open(request, plan);
     }
+    private void openTools(String link) {
+        if (!authorize()) return;
+        LinkToolsActivity.open(this, link, session.source);
+        finish();
+    }
     private void openSingle(String link, String target) {
         Bundle request = singleRequest(link);
         LaunchPlanner.PlanningResult result = session.routing.plan(this, request);
-        if (session.shared && "no_match".equals(result.reason()) && RouteLink.validHttp(link)) {
-            openBrowser(link, target);
+        if ("no_match".equals(result.reason()) && RouteLink.validHttp(link)) {
+            if (session.shared && (!target.isEmpty() || !new BrowserStore(this).selectedPackage().isEmpty()))
+                openBrowser(link, target);
+            else openTools(link);
             return;
         }
         LaunchPlanner.Plan plan = result.plan();
@@ -235,13 +285,14 @@ public final class LinkChoiceActivity extends ComponentActivity {
         try {
             Intent ready = LaunchPlanner.directIfReady(this, plan);
             if (!authorize()) return;
-            if (ready != null) startActivity(ready);
-            else {
+            boolean transit = ready == null;
+            if (transit) {
                 String token = BridgeProvider.issueChoice(request, session.identity);
                 if (token == null) { failure("无法创建流转请求，请重新识别。"); return; }
-                startActivity(new Intent(this, TransitActivity.class).putExtra("token", token));
+                ready = new Intent(this, TransitActivity.class).putExtra("token", token);
             }
-            finish();
+            if (session.batches != null) session.batches.launch(this, ready, transit, session.began + SESSION_TTL);
+            else { startActivity(ready); finish(); }
         } catch (RuntimeException unavailable) { failure("目标应用无法处理该链接，请检查应用和规则。"); }
     }
     private Bundle singleRequest(String link) {
@@ -251,7 +302,7 @@ public final class LinkChoiceActivity extends ComponentActivity {
     }
     private Bundle batchRequest() {
         Bundle request = request();
-        request.putStringArrayList("links", new ArrayList<>(session.selected));
+        request.putStringArrayList("links", new ArrayList<>(session.batches == null ? session.selected : session.batches.current()));
         return request;
     }
     private Bundle request() {
@@ -275,7 +326,10 @@ public final class LinkChoiceActivity extends ComponentActivity {
     }
     private void failure(String message) {
         main.removeCallbacks(expire);
-        if (session != null) session.closed = true;
+        if (session != null) {
+            session.closed = true;
+            if (session.batches != null) session.batches.close();
+        }
         DragMenuUi.showActions(this, message, List.of("关闭"), ignored -> finish());
     }
 }

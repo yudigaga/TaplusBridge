@@ -16,6 +16,9 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.ArrayDeque;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -40,6 +43,8 @@ public final class RecognitionDragReadinessAndroidTest {
     private HostRecognitionEnhancer enhancer;
     private RecognitionEpochs origins;
     private PolicyProvider provider;
+    private final ArrayDeque<Runnable> checks = new ArrayDeque<>();
+    private String source = "com.example.source";
     private final Object service = new Object(), result = new Object();
 
     @Before public void setup() throws Exception {
@@ -47,8 +52,9 @@ public final class RecognitionDragReadinessAndroidTest {
         provider = Robolectric.buildContentProvider(PolicyProvider.class).create(BridgeContract.AUTHORITY).get();
         ShadowContentResolver.registerProviderInternal(BridgeContract.AUTHORITY, provider);
         enhancer = new HostRecognitionEnhancer(Model.class);
-        hooks = new RecognitionHooks(null, () -> "com.example.source", enhancer,
-                FakeHost.class.getDeclaredMethod("application"), FakeHost.class.getDeclaredMethod("publish", ArrayList.class));
+        hooks = new RecognitionHooks(null, () -> source, enhancer,
+                FakeHost.class.getDeclaredMethod("application"), FakeHost.class.getDeclaredMethod("publish", ArrayList.class),
+                checks::add);
         field(RecognitionHooks.class, "active").setBoolean(hooks, true);
         field(RecognitionHooks.class, "epoch").setLong(hooks, EPOCH);
         field(RecognitionHooks.class, "dragPick").set(hooks, new RecognitionHooks.DragPick(EPOCH, service, result, 1000));
@@ -60,6 +66,7 @@ public final class RecognitionDragReadinessAndroidTest {
     @After public void resetHost() {
         FakeHost.context = null;
         FakeHost.task = null;
+        FakeHost.publications = 0;
     }
 
     @Test public void multipleCurrentLinksAreReadyWhileTheOnlineRecommendationIsStillPending() {
@@ -136,6 +143,147 @@ public final class RecognitionDragReadinessAndroidTest {
         assertFalse(snapshot.waiting());
     }
 
+    private AutoProbeReadiness nativePick(long at) throws Exception {
+        source = "com.tencent.mm";
+        field(RecognitionHooks.class, "pickService").set(hooks, service);
+        field(RecognitionHooks.class, "probeGeometry").setBoolean(hooks, true);
+        field(RecognitionHooks.class, "lastPickAt").setLong(hooks, at);
+        field(RecognitionHooks.class, "dragPick").set(hooks, new RecognitionHooks.DragPick(EPOCH, service, result, at));
+        field(RecognitionHooks.class, "supportedHost").set(hooks, Boolean.TRUE);
+        AutoProbeReadiness state = (AutoProbeReadiness) field(RecognitionHooks.class, "autoProbe").get(hooks);
+        state.reset(EPOCH);
+        return state;
+    }
+
+    private void answerAvailability() throws Exception {
+        assertEquals(1, checks.size());
+        FutureTask<Void> task = new FutureTask<>(checks.remove(), null);
+        new Thread(task).start();
+        task.get(5, TimeUnit.SECONDS);
+        assertFalse(provider.availableOnMain);
+    }
+
+    @Test public void repeatedSegmentCallbacksShareOneBackgroundCheckAndLateLinksPreventProbe() throws Exception {
+        AutoProbeReadiness state = nativePick(1);
+        for (int i = 0; i < 20; i++) hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        assertEquals(0, provider.availability);
+        answerAvailability();
+        assertEquals(1, provider.availability);
+        enhancer.captureText(URL, "ocr");
+        ShadowLooper.idleMainLooper();
+        assertFalse(state.current(EPOCH));
+        assertEquals(0, provider.arms);
+        System.out.println("autoProbe callbacks=20 checks=" + provider.availability
+                + " main=" + provider.availableOnMain + " arms=" + provider.arms);
+    }
+
+    @Test public void replacedNativeResultCannotUseAnEarlierAvailabilityResponse() throws Exception {
+        AutoProbeReadiness state = nativePick(1);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        answerAvailability();
+        field(RecognitionHooks.class, "dragPick").set(hooks, new RecognitionHooks.DragPick(EPOCH, service, new Object(), 1));
+        ShadowLooper.idleMainLooper();
+        assertTrue(state.ready(EPOCH));
+        assertEquals(0, provider.arms);
+    }
+
+    @Test public void changedSourceCannotUseAnEarlierAvailabilityResponse() throws Exception {
+        AutoProbeReadiness state = nativePick(1);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        answerAvailability();
+        source = "com.tencent.mobileqq";
+        ShadowLooper.idleMainLooper();
+        assertTrue(state.ready(EPOCH));
+        assertEquals(0, provider.arms);
+    }
+
+    @Test public void recognitionDelayKeepsOneWakeupAndRechecksPermissionBeforeClaim() throws Exception {
+        long now = android.os.SystemClock.elapsedRealtime();
+        AutoProbeReadiness state = nativePick(now);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        answerAvailability();
+        ShadowLooper.idleMainLooper();
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper(499, TimeUnit.MILLISECONDS);
+        assertTrue(checks.isEmpty());
+        assertTrue(state.ready(EPOCH));
+        assertEquals(0, provider.arms);
+        provider.enabled = false;
+        ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS);
+        answerAvailability();
+        ShadowLooper.idleMainLooper();
+        assertTrue(state.ready(EPOCH));
+        assertEquals(0, provider.arms);
+    }
+
+    @Test public void completedCheckClaimsOnlyOnMainWhenReadinessStillHolds() throws Exception {
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+        AutoProbeReadiness state = nativePick(1);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        answerAvailability();
+        assertTrue(state.ready(EPOCH));
+        ShadowLooper.idleMainLooper();
+        assertTrue(state.current(EPOCH));
+        assertEquals(1, provider.arms);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        assertTrue(checks.isEmpty());
+        assertEquals(1, provider.arms);
+    }
+
+    @Test public void pendingRecommendationAndRecognitionOnlyPicksCannotQueueProbe() throws Exception {
+        AutoProbeReadiness state = nativePick(1);
+        long task = state.recommendationStarted(EPOCH);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        assertTrue(checks.isEmpty());
+        assertTrue(state.recommendationFinished(EPOCH, task));
+        field(RecognitionHooks.class, "recognitionOnlyEpoch").setLong(hooks, EPOCH);
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        assertTrue(checks.isEmpty());
+        assertEquals(0, provider.availability);
+    }
+
+    @Test public void textCanPublishAtRecognitionDeadlineWhileRecommendationIsPendingAndOcrAddsLater() throws Exception {
+        AutoProbeReadiness state = nativePick(android.os.SystemClock.elapsedRealtime());
+        state.recommendationStarted(EPOCH);
+        enhancer.captureText(URL, "native");
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        assertEquals(0, provider.availability);
+        answerAvailability();
+        ShadowLooper.idleMainLooper(499, TimeUnit.MILLISECONDS);
+        assertEquals(0, FakeHost.publications);
+        ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS);
+        assertEquals(1, FakeHost.publications);
+        assertEquals(List.of(URL), hooks.dragSnapshot(service, result, EPOCH).links());
+        enhancer.captureText(SECOND_URL, "ocr");
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        assertEquals(2, FakeHost.publications);
+        assertEquals(List.of(URL, SECOND_URL), hooks.dragSnapshot(service, result, EPOCH).links());
+        assertEquals(1, provider.availability);
+        assertEquals(0, provider.arms);
+    }
+
+    @Test public void delayedPublicationCannotCrossNativePicks() throws Exception {
+        nativePick(1);
+        enhancer.captureText(URL, "assist");
+        hooks.segmentComplete(FakeHost.context);
+        ShadowLooper.idleMainLooper();
+        answerAvailability();
+        field(RecognitionHooks.class, "dragPick").set(hooks, new RecognitionHooks.DragPick(EPOCH, service, new Object(), 1));
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+        assertEquals(0, FakeHost.publications);
+        assertTrue(checks.isEmpty());
+    }
+
     private void recommendationFrom(long taskEpoch) {
         FakeHost.task = new FakeTask();
         origins.reset(taskEpoch);
@@ -155,9 +303,10 @@ public final class RecognitionDragReadinessAndroidTest {
 
     public static final class FakeHost {
         static Context context;
+        static int publications;
         public static FakeTask task;
         public static Context application() { return context; }
-        public static void publish(ArrayList<?> cards) { }
+        public static void publish(ArrayList<?> cards) { publications++; }
     }
 
     @SuppressWarnings("deprecation") public static final class FakeTask extends AsyncTask<Void, Void, String> {
@@ -168,8 +317,19 @@ public final class RecognitionDragReadinessAndroidTest {
 
     public static final class PolicyProvider extends ContentProvider {
         boolean serverEnabled = true;
+        int availability, arms;
+        boolean enabled = true, availableOnMain;
         public boolean onCreate() { return true; }
         public Bundle call(String method, String arg, Bundle input) {
+            if ("capture_available".equals(method)) {
+                availability++;
+                availableOnMain |= android.os.Looper.myLooper() == android.os.Looper.getMainLooper();
+                Bundle response = new Bundle();
+                response.putBoolean("enabled", enabled);
+                response.putInt("recognition_delay", 500);
+                return response;
+            }
+            if ("probe_arm".equals(method)) { arms++; return Bundle.EMPTY; }
             if (!RecognitionChannels.KEY.equals(method)) return null;
             Bundle response = new Bundle();
             response.putBoolean("active", true);

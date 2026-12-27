@@ -31,6 +31,19 @@ public final class ScopeCapturePayloadAndroidTest {
 
     private static final long NOW = 40_000;
 
+    @Test public void directHitRequiresAnOrderedSetOfValidatedStructuredAddresses() {
+        Bundle data = metadata();
+        data.putLong("gesture_elapsed", NOW - 1000);
+        data.putBoolean(ScopeCapturePayload.DIRECT_HIT_KEY, true);
+        assertThrows(IllegalArgumentException.class, () -> ScopeCapturePayload.validate(data, NOW));
+        String[] urls = {"https://direct.example/1", "https://nearby.example/2"};
+        data.putStringArray(ScopeCapturePayload.STRUCTURED_URLS_KEY, urls);
+        assertNotNull(ScopeCapturePayload.validate(data, NOW));
+        assertArrayEquals(urls, ScopeCapturePayload.structuredUrls(data));
+        data.putString(ScopeCapturePayload.DIRECT_HIT_KEY, "true");
+        assertThrows(IllegalArgumentException.class, () -> ScopeCapturePayload.validate(data, NOW));
+    }
+
     @Test public void validSystemMetadataKeepsOriginalCoordinatesAndAllowsChromiumActivityName() {
         ScopeCapturePayload.Metadata data = ScopeCapturePayload.validate(metadata(), NOW);
         assertEquals("com.android.chrome",data.source());

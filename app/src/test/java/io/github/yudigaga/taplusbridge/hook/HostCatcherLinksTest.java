@@ -74,14 +74,14 @@ public final class HostCatcherLinksTest {
                 List.of("https://example.com/shared"));
     }
 
-    @Test public void sourceOrderDeduplicationAndSixtyFourLinkCapMatchRecognition() throws Exception {
+    @Test public void sourceOrderAndDeduplicationMatchRecognitionAcrossBatches() throws Exception {
         List<String> otherJobLinks = new ArrayList<>();
         for (int i = 3; i < 80; i++) otherJobLinks.add("https://example.com/" + i);
         Object catcher = new Catcher(Map.of("text", "https://example.com/0"),
                 Map.of("imageLink", "https://example.com/1"),
                 List.of("https://example.com/0", "https://example.com/2"),
                 Map.of("other_job", otherJobLinks));
-        assertSharedLinks(catcher, java.util.stream.IntStream.range(0, 64)
+        assertSharedLinks(catcher, java.util.stream.IntStream.range(0, 80)
                 .mapToObj(i -> "https://example.com/" + i).toList());
     }
 

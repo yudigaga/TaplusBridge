@@ -19,7 +19,11 @@ import java.util.List;
 /** Browser candidates advertise general web handling or the platform browser category. */
 public final class BrowserApps {
     public record Target(String packageName, String label, Drawable icon) {}
-    private BrowserApps() {}
+    private final Context context;
+    private java.util.Set<String> packages;
+
+    /** Each instance belongs to one preview request. Do not reuse it for a later bind or launch. */
+    public BrowserApps(Context context) { this.context = context; }
 
     public static List<Target> installed(Context context) {
         PackageManager packages = context.getPackageManager();
@@ -45,9 +49,14 @@ public final class BrowserApps {
 
     /** Recheck both browser status and this URL; constructing the intent never launches it. */
     public static Intent viewIntent(Context context, String url, String packageName) {
+        return new BrowserApps(context).viewIntent(url, packageName);
+    }
+
+    public Intent viewIntent(String url, String packageName) {
         if (!RouteLink.validHttp(url) || !HostPolicy.validTarget(packageName)) return null;
         try {
-            if (!candidates(context).containsKey(packageName)) return null;
+            if (packages == null) packages = candidates(context).keySet();
+            if (!packages.contains(packageName)) return null;
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     .addCategory(Intent.CATEGORY_BROWSABLE).setPackage(packageName);
             ResolveInfo resolved = context.getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);

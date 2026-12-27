@@ -216,13 +216,13 @@ public final class HostDragDeliveryAndroidTest {
         assertDelivered("recognized words", List.of());
     }
 
-    @Test public void theRealCompletionFiltersBeforeItsSixtyFourLinkLimit() throws Exception {
+    @Test public void theRealCompletionFiltersBeforeItsLinkLimit() throws Exception {
         List<String> expected = new ArrayList<>();
         capturedEntries().addAll(List.of("javascript:alert(1)", "https://example.com/%0Ahidden"));
-        for (int i = 0; i < 65; i++) {
+        for (int i = 0; i < 257; i++) {
             String url = "https://example.net/card/" + i;
             capturedEntries().add(url);
-            if (i < 64) expected.add(url);
+            if (i < 256) expected.add(url);
         }
         perform(); finishDelivery();
         assertDelivered("recognized words", expected);
