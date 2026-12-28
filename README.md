@@ -12,7 +12,7 @@
 
 ---
 
-本版 **0.18.0 / 117** · [更新说明](docs/release-notes-0.18.0-release.md) · [已发布版本](https://github.com/yudigaga/TaplusBridge/releases)
+本版 **0.18.6 / 124** · [更新说明](docs/release-notes-0.18.6-release.md) · [已发布版本](https://github.com/yudigaga/TaplusBridge/releases)
 
 > **旧签名升级须知。** 从 0.15.53 或更早的公开旧签名版本升级前，请导出手动规则并记录其他设置。卸载旧版后安装新版，再启用模块并核对 LSPosed 作用域。详细步骤见[更新说明](docs/release-notes-0.15.71-release.md)。
 
@@ -33,6 +33,7 @@
 
 ## 主要功能
 
+- **链接工具** 在「识别 → 识别增强与来源」中控制长按和剪贴板的工具卡片。关闭后仍可按规则打开链接。
 - **内容与链接测试台** 支持本地分析分享文案、网盘提取码、联系方式和日程。可查看链接来源、清理结果和命中规则。
 - **图片识别** 支持分享单张图片或从测试台选图。框选后可识别文字、二维码和条形码，复制或分享选区。
 - **分享与清理** 支持系统文本分享，自动清理常见追踪参数，可按域名补充规则和例外。
@@ -50,7 +51,7 @@
 
 - [使用指南](docs/usage.md)：设置保存、来源名单、三段计时、补点、浏览器、选字工具条、翻译与 Lens。
 - [文档索引](docs/README.md)：当前指南、本版技术记录及历史版本记录。
-- [0.16.2 更新说明](docs/release-notes-0.16.2-release.md) · [0.15.71 更新说明](docs/release-notes-0.15.71-release.md) · [0.15.53 历史发布验证](docs/2026-11-19-release-0.15.53.md)
+- [0.18.0 更新说明](docs/release-notes-0.18.0-release.md) · [0.16.2 更新说明](docs/release-notes-0.16.2-release.md) · [0.15.71 更新说明](docs/release-notes-0.15.71-release.md) · [0.15.53 历史发布验证](docs/2026-11-19-release-0.15.53.md)
 
 隐藏桌面图标后，可从 **LSPosed → TaplusBridge → 模块设置**重新进入，在「概览 → 运行与授权」恢复图标。隐藏图标不关闭模块。
 

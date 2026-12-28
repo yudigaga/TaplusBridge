@@ -375,7 +375,8 @@ public final class RecognitionHooks {
                                 if (!ready) schedulePublish();
                                 if (ready && enhancer.hasPreviewLinks()) recordStatus(context,
                                         replacement.isEmpty() ? RecognitionReport.UNMATCHED : RecognitionReport.CARDS);
-                                if (ready && policy.managed()) enhancer.appendTools(cards, safeSource(), false);
+                                if (ready && policy.managed())
+                                    enhancer.appendTools(cards, safeSource(), false, policy.linkToolsEnabled());
                                 enhancer.diagnostic(synthetic.get() ? "publish_local" : "publish_server", "published",
                                         null, input.size(), replacement.size(), null, null);
                             }

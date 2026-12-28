@@ -32,6 +32,7 @@ public final class SettingsBackup {
     private static final String FORMAT = "taplus-bridge-settings";
     private static final Map<String, String> SWITCHES = Map.of(
             "enabled", "应用流转", "native", "原生目标兜底", "recognition", "识别增强",
+            ConfigStore.LINK_TOOLS_KEY, "链接工具",
             "capture", "聊天卡片", "google_lens", "识图", ConfigStore.CLOUD_LINK_HANDOFF_KEY, "网盘链接适配",
             ConfigStore.SCOPE_CAPTURE_KEY, "截图兜底", ConfigStore.SCOPE_LINK_PROBE_KEY, "补点");
     private final Context context;
@@ -90,6 +91,7 @@ public final class SettingsBackup {
         switches.put("enabled", config.enabled());
         switches.put("native", config.nativeEnabled());
         switches.put("recognition", config.recognitionEnabled());
+        switches.put(ConfigStore.LINK_TOOLS_KEY, config.linkToolsEnabled());
         switches.put("capture", config.captureEnabled());
         switches.put("google_lens", config.lensEnabled());
         switches.put(ConfigStore.CLOUD_LINK_HANDOFF_KEY, config.cloudLinkHandoffEnabled());
@@ -110,6 +112,11 @@ public final class SettingsBackup {
             JSONObject root = new JSONObject(json);
             if (!FORMAT.equals(root.get("format")) || !Integer.valueOf(1).equals(root.get("version")))
                 throw new IllegalArgumentException("备份格式或版本不支持");
+            var checked = JsonParser.parseString(json).getAsJsonObject();
+            if (!root.has(ConfigStore.LINK_TOOLS_KEY)) {
+                root.put(ConfigStore.LINK_TOOLS_KEY, true);
+                checked.addProperty(ConfigStore.LINK_TOOLS_KEY, true);
+            }
             Map<String, Boolean> switches = new LinkedHashMap<>();
             for (String key : SWITCHES.keySet()) switches.put(key, (Boolean) root.get(key));
             Set<String> disabled = new TreeSet<>();
@@ -130,7 +137,6 @@ public final class SettingsBackup {
                     QueryCleanup.parse(root.getJSONObject("cleanup").toString()),
                     RuleJsonCodec.decode(root.getJSONArray("manual").toString()), disabled, browser, portable);
             // Reject fields discarded or coerced by permissive platform JSON readers.
-            var checked = JsonParser.parseString(json).getAsJsonObject();
             if (root.getJSONObject("cleanup").getInt("schema") == 1) {
                 var legacy = checked.getAsJsonObject("cleanup");
                 legacy.addProperty("schema", 2);

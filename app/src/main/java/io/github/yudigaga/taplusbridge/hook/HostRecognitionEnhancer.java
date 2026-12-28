@@ -556,8 +556,14 @@ public final class HostRecognitionEnhancer {
         return result;
     }
 
-    synchronized void appendTools(ArrayList<Object> cards, String source, boolean clipboard) {
+    synchronized void appendTools(ArrayList<Object> cards, String source, boolean clipboard, boolean linkToolsEnabled) {
         if (!hasSceneContent()) return;
+        if (!linkToolsEnabled) {
+            cards.removeIf(card -> {
+                LinkCard entry = linkCard(card);
+                return entry != null && entry.tools() && entry.picture() == null;
+            });
+        }
         for (Object card : cards) {
             LinkCard entry = linkCard(card);
             if (entry != null && entry.tools()) return;
@@ -566,6 +572,7 @@ public final class HostRecognitionEnhancer {
             String caption = codeUrls.isEmpty() ? "框选识别" : "框选识别 · 发现图码";
             addToolCard(cards,caption,new LinkCard(List.of(),source,false,true,null,picture,previewIdentity));
         }
+        if (!linkToolsEnabled) return;
         SceneCandidates ranked=new SceneCandidates();
         for (int i=0;i<structuredPreview.size();i++)
             ranked.add(structuredPreview.get(i),i==0 && directHit ? Origin.TOUCH : Origin.CARD);

@@ -50,6 +50,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
     var appPolicies by remember { mutableStateOf(controller.getAppPolicies()) }
     val hasProbeOverride = remember(appPolicies) { appPolicies.packages().any { appPolicies.get(it).linkProbe() == true } }
     var channels by remember { mutableStateOf(controller.recognitionChannels()) }
+    var linkTools by remember { mutableStateOf(controller.linkToolsEnabled()) }
     var screenshot by remember { mutableStateOf(controller.scopeCaptureEnabled()) }
     var lens by remember { mutableStateOf(initialState.lensEnabled) }
     var moduleEnabled by remember { mutableStateOf(initialState.enabled) }
@@ -87,6 +88,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
             linkProbe = controller.scopeLinkProbeEnabled()
             appPolicies = controller.getAppPolicies()
             channels = controller.recognitionChannels()
+            linkTools = controller.linkToolsEnabled()
             screenshot = controller.scopeCaptureEnabled()
             val current = controller.snapshot()
             lens = current.lensEnabled
@@ -111,6 +113,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
         } catch (failure: RuntimeException) { error = failure.message ?: "识别设置保存失败，请重试" }
         linkProbe = controller.scopeLinkProbeEnabled()
         channels = controller.recognitionChannels()
+        linkTools = controller.linkToolsEnabled()
         screenshot = controller.scopeCaptureEnabled()
         val current = controller.snapshot()
         lens = current.lensEnabled
@@ -321,6 +324,13 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
                                 item { SwitchPreference(enhancement, { value -> changeRecognition { controller.setRecognitionEnabled(value) } },
                                     title = "模块识别增强", summary = "补充链接并介入宿主来源过滤；关闭后宿主原有识别仍可运行",
                                     modifier = Modifier.testTag("toggle.recognition").semantics { toggleableState = if (enhancement) ToggleableState.On else ToggleableState.Off }) }
+                                item {
+                                    SwitchPreference(linkTools, { value -> changeRecognition { controller.setLinkToolsEnabled(value) } },
+                                        title = "链接工具", summary = "关闭后隐藏长按和剪贴板中的「链接工具」与「内容识别」卡片，仍可打开链接",
+                                        modifier = Modifier.testTag("toggle.link_tools").semantics {
+                                            toggleableState = if (linkTools) ToggleableState.On else ToggleableState.Off
+                                        })
+                                }
                                 item { QuietText(if (enhancement) "切换立即保存。可只开启一路进行观察；日志区分链接来源和新增数量。分词只是处理已有文字，图片 OCR 使用已有图片；页面的保存手势或放弃手势不会回改这些开关。"
                                     else "宿主原有文字、OCR 和推荐照常运行；下方来源选择仍用于模块拖入等链路，可以独立调整。",
                                     Modifier.testTag("recognition.immediate_hint")) }

@@ -73,7 +73,6 @@ public final class LinkToolsActivity extends ComponentActivity {
         }
         if (!current()) { finish(); return; }
         controller = new SettingsController(this);
-        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         LinkToolsUi.install(this, controller, session.data);
     }
 

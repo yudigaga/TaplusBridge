@@ -70,6 +70,25 @@ public final class SettingsBackupAndroidTest {
         assertEquals("secure.example", config.queryCleanup().exceptionsText());
     }
 
+    @Test public void linkToolsRoundTripAndEarlierBackupsDefaultToEnabled() throws Exception {
+        var legacy = new JSONObject(backup.exportJson());
+        assertEquals(Boolean.TRUE, legacy.remove(ConfigStore.LINK_TOOLS_KEY));
+        config.setLinkToolsEnabled(false);
+        String disabled = backup.exportJson();
+        assertEquals(Boolean.FALSE, new JSONObject(disabled).get(ConfigStore.LINK_TOOLS_KEY));
+        var enable = backup.preview(legacy.toString());
+        assertTrue(enable.summary().contains("链接工具 → 开启"));
+        assertFalse(config.linkToolsEnabled());
+        backup.restore(enable);
+        assertTrue(config.linkToolsEnabled());
+        var disable = backup.preview(disabled);
+        assertTrue(disable.summary().contains("链接工具 → 关闭"));
+        backup.restore(disable);
+        assertFalse(config.linkToolsEnabled());
+        assertTrue(config.recognitionEnabled());
+        assertEquals(disabled, backup.exportJson());
+    }
+
     @Test public void cleanupBackupRestoresAutomaticOnlyAndExplicitlyDisabledCustomRules() throws Exception {
         String automatic = backup.exportJson();
         assertEquals("", new JSONObject(automatic).getJSONObject("cleanup").getString("rules"));
@@ -122,6 +141,8 @@ public final class SettingsBackupAndroidTest {
         String full = populate();
         for (String bad : List.of(original + "junk", "{bad}", new JSONObject(original).put("version", 2).toString(),
                 new JSONObject(original).put("apiKey", "injected").toString(),
+                new JSONObject(original).put(ConfigStore.LINK_TOOLS_KEY, "false").toString(),
+                new JSONObject(original).put(ConfigStore.LINK_TOOLS_KEY, JSONObject.NULL).toString(),
                 new JSONObject(original).put("browser", "invalid").toString(),
                 original.replace("\"version\":1", "\"version\":1,\"version\":1"),
                 original.replace("\"enabled\":true", "\"enabled\":1"))) {

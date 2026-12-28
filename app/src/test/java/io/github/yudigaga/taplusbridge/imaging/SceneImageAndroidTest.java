@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.view.WindowManager;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.config.SourceScopePolicy;
 import java.time.Duration;
@@ -50,6 +51,7 @@ public final class SceneImageAndroidTest {
         assertNotNull(launch);
         assertEquals(Set.of("token"),launch.getExtras().keySet());
         try (var controller=org.robolectric.Robolectric.buildActivity(HostImageActivity.class,launch).setup()) {
+            assertEquals(0, controller.get().getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE);
             org.robolectric.shadows.ShadowActivity owner=org.robolectric.shadow.api.Shadow.extract(controller.get());
             Intent next=null;
             for (int i=0;i<200 && next==null;i++) {
@@ -82,6 +84,14 @@ public final class SceneImageAndroidTest {
                 data.putParcelable("fd",pipe[0]);
                 assertTrue(HostImageActivity.prepare(context,data).isEmpty());
             }
+        }
+    }
+
+    @Test public void imageRecognitionAllowsScreenshotsOnTheModuleWindow() {
+        Intent request = SceneImageActivity.intent(context, bitmap, .25f, .75f, "example.allowed");
+        try (var controller = org.robolectric.Robolectric.buildActivity(SceneImageActivity.class, request).create()) {
+            assertFalse(controller.get().isFinishing());
+            assertEquals(0, controller.get().getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE);
         }
     }
 

@@ -335,7 +335,7 @@ public final class HostRecognitionDisplayAndroidTest {
         enhancer.captureText(raw,"ocr");
         assertTrue(enhancer.capturedLinks().isEmpty());
         ArrayList<Object> cards=new ArrayList<>();
-        enhancer.appendTools(cards, "com.example.reader", false);
+        enhancer.appendTools(cards, "com.example.reader", false, true);
         assertEquals(raw,HostRecognitionEnhancer.linkCard(cards.get(0)).evidence().getString("scene_ocr"));
         enhancer.captureText("https://reader.example/","native");
         assertEquals(java.util.List.of("https://reader.example/"),enhancer.capturedLinks());
@@ -347,7 +347,7 @@ public final class HostRecognitionDisplayAndroidTest {
         enhancer.captureText(page,"assist");
         enhancer.captureText(direct,"ocr");
         ArrayList<Object> cards=new ArrayList<>();
-        enhancer.appendTools(cards, "com.example.reader", false);
+        enhancer.appendTools(cards, "com.example.reader", false, true);
         var card=HostRecognitionEnhancer.linkCard(cards.get(0));
         assertEquals(List.of(direct,page),card.links());
         int[] ranks=card.evidence().getIntArray("origins");
@@ -356,19 +356,44 @@ public final class HostRecognitionDisplayAndroidTest {
         assertNull(HostRecognitionEnhancer.linkCard(cards.get(0)));
         cards.clear();
         enhancer.selectedText("电话 138 0000 0000");
-        enhancer.appendTools(cards,"com.example.reader",false);
+        enhancer.appendTools(cards,"com.example.reader",false, true);
         var phone=HostRecognitionEnhancer.linkCard(cards.get(0));
         assertTrue(phone.links().isEmpty());
         assertEquals("电话 138 0000 0000",phone.evidence().getString("scene_text"));
         assertFalse(phone.evidence().containsKey("scene_ocr"));
     }
 
+    @Test public void switchingOffToolsKeepsDestinationsAndImageSelectionButHidesBothToolCaptions() {
+        String source = "com.example.reader";
+        enhancer.selectedText("项目地址：查看链接");
+        var cards = new ArrayList<Object>();
+        enhancer.appendTools(cards, source, false, false);
+        assertTrue(cards.isEmpty());
+        enhancer.captureProbeUrl(BILI_URL);
+        cards = enhancer.merge(context, new ArrayList<>(), source);
+        enhancer.appendTools(cards, source, false, true);
+        assertEquals(2, cards.size());
+        enhancer.appendTools(cards, source, false, false);
+        assertEquals(1, cards.size());
+        assertEquals("在哔哩哔哩打开", ((FakeModel) cards.get(0)).title);
+        assertEquals(List.of(BILI_URL), HostRecognitionEnhancer.batchLinks(cards.get(0)));
+        assertEquals(List.of(BILI_URL), enhancer.capturedLinks());
+
+        HostPictureAndroidTest.Pick pick = new HostPictureAndroidTest.Pick();
+        pick.image.putParcelable("viewBitmap", Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888));
+        enhancer.picture(HostPicture.from(pick, true));
+        enhancer.appendTools(cards, source, false, false);
+        assertEquals(2, cards.size());
+        assertEquals("框选识别", ((FakeModel) cards.get(1)).title);
+        assertNotNull(HostRecognitionEnhancer.linkCard(cards.get(1)).picture());
+    }
+
     @Test public void toolsUseOnlyThisPicksAddressesAndExpireWithItsCards() throws Exception {
         String first = "https://a.example/path?utm_source=x", second = "https://b.example/post";
         enhancer.captureText(first + "\n" + second, "native");
         var list = new ArrayList<Object>();
-        enhancer.appendTools(list, "com.example.reader", false);
-        enhancer.appendTools(list, "com.example.reader", false);
+        enhancer.appendTools(list, "com.example.reader", false, true);
+        enhancer.appendTools(list, "com.example.reader", false, true);
         assertEquals(1,list.size());
         Object model = list.get(0);
         var tools = HostRecognitionEnhancer.linkCard(model);
@@ -382,7 +407,7 @@ public final class HostRecognitionDisplayAndroidTest {
         assertNull(HostRecognitionEnhancer.linkCard(model));
         assertTrue(HostRecognitionEnhancer.isOwnedLinkCard(model));
         var empty = new ArrayList<Object>();
-        enhancer.appendTools(empty, null, false);
+        enhancer.appendTools(empty, null, false, true);
         assertTrue(empty.isEmpty());
     }
 

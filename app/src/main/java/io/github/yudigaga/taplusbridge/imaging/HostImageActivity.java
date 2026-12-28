@@ -9,7 +9,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
-import android.view.WindowManager;
 import android.widget.Toast;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.hook.HostPolicy;
@@ -78,7 +77,6 @@ public final class HostImageActivity extends Activity {
     }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         ticket=(Ticket)getLastNonConfigurationInstance();
         if (ticket==null && state==null) ticket=take(getIntent().getStringExtra("token"));
         if (ticket==null || !ticket.valid(this)) { finish();return; }

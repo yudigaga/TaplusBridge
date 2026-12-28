@@ -114,6 +114,31 @@ public final class LinkChoiceRequestsAndroidTest {
         assertTrue(provider.call("link_choice_prepare", null, input).isEmpty());
     }
 
+    @Test public void disabledToolsRejectStaleHostClicksButKeepBatchAndExplicitToolsAvailable() throws Exception {
+        ShadowBinder.setCallingUid(hostUid);
+        Bundle input = new Bundle();
+        input.putStringArrayList("links", new ArrayList<>(List.of(URL, MAGNET)));
+        input.putBoolean("clipboard", true);
+        Bundle initial = provider.call(RecognitionChannels.KEY, null, Bundle.EMPTY);
+        assertTrue(initial.getBoolean(ConfigStore.LINK_TOOLS_KEY));
+        config.setLinkToolsEnabled(false);
+        Bundle changed = provider.call(RecognitionChannels.KEY, null, Bundle.EMPTY);
+        assertFalse(changed.getBoolean(ConfigStore.LINK_TOOLS_KEY, true));
+        assertEquals(initial.getString("identity"), changed.getString("identity"));
+        assertEquals(initial.getString("channels"), changed.getString("channels"));
+        assertTrue(changed.getBoolean("active"));
+        Bundle rejected = provider.call("link_tools_prepare", null, input);
+        assertEquals("link_tools_disabled", rejected.getString("reason"));
+        assertFalse(rejected.containsKey("direct"));
+        Intent batch = provider.call("link_choice_prepare", null, input).getParcelable("direct");
+        assertEquals(List.of(URL, MAGNET), consume(batch.getStringExtra("token")).getStringArrayList("links"));
+        Intent manual = LinkChoiceRequests.prepareTools(context, URL, null);
+        assertEquals(List.of(URL), consume(manual.getStringExtra("token")).getStringArrayList("links"));
+        config.setLinkToolsEnabled(true);
+        Intent tools = provider.call("link_tools_prepare", null, input).getParcelable("direct");
+        assertEquals(List.of(URL, MAGNET), consume(tools.getStringExtra("token")).getStringArrayList("links"));
+    }
+
     @Test public void onlyVerifiedHostsCanPrepareToolsAndOnlyAnOpaqueTicketLeavesTheProvider() throws Exception {
         Bundle input = new Bundle();
         input.putStringArrayList("links", new ArrayList<>(List.of(URL,MAGNET)));

@@ -312,6 +312,10 @@ public final class SettingsController implements AutoCloseable {
         RuntimePublisher.publishSavedSettings(context);
     }
     public RecognitionChannels recognitionChannels() { return config.recognitionChannels(); }
+    public boolean linkToolsEnabled() { return config.linkToolsEnabled(); }
+    public void setLinkToolsEnabled(boolean enabled) {
+        requireOpen(); config.setLinkToolsEnabled(enabled);
+    }
     public void setRecognitionChannel(RecognitionChannels.Channel channel, boolean enabled) {
         requireOpen(); config.setRecognitionChannel(channel, enabled);
         RuntimePublisher.publishSavedSettings(context);

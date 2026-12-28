@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.graphics.Rect;
 import android.os.Parcelable;
+import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.RecognitionChannels.Channel;
 import io.github.yudigaga.taplusbridge.runtime.BridgeTransport;
@@ -14,9 +15,10 @@ import java.util.Map;
 final class RecognitionPolicy {
     private RecognitionPolicy() {}
 
-    record State(RecognitionChannels channels, boolean managed, String identity, long readMillis, String status) {
+    record State(RecognitionChannels channels, boolean managed, String identity, long readMillis, String status,
+                 boolean linkToolsEnabled) {
         State(RecognitionChannels channels, boolean managed) {
-            this(channels, managed, "", 0, managed ? "ready" : "publication_unavailable");
+            this(channels, managed, "", 0, managed ? "ready" : "publication_unavailable", managed);
         }
         boolean disabled(Channel channel) { return managed && !channels.enabled(channel); }
         boolean commerceDisabled() { return disabled(Channel.CLIPBOARD) || disabled(Channel.SERVER); }
@@ -61,12 +63,13 @@ final class RecognitionPolicy {
                     || !(result.get("identity") instanceof String identity) || identity.isBlank()
                     || identity.length() > 128 || !(result.get("channels") instanceof String channels))
                 return unavailable("publication_unavailable", readMillis);
-            return new State(RecognitionChannels.parse(channels), true, identity, readMillis, "ready");
+            return new State(RecognitionChannels.parse(channels), true, identity, readMillis, "ready",
+                    result.getBoolean(ConfigStore.LINK_TOOLS_KEY, true));
         } catch (RuntimeException failure) { return unavailable("transport_unavailable", readMillis); }
     }
 
     private static State unavailable(String reason, long readMillis) {
-        return new State(RecognitionChannels.disabled(), false, "", readMillis, reason);
+        return new State(RecognitionChannels.disabled(), false, "", readMillis, reason, false);
     }
 
     static Map<?, ?> properties(Object result) {

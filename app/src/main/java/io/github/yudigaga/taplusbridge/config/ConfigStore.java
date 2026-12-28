@@ -24,6 +24,7 @@ public final class ConfigStore {
     public static final String SOURCE_SCOPE_CHANGED = "io.github.yudigaga.taplusbridge.SOURCE_SCOPE_CHANGED";
     public static final String SCOPE_CAPTURE_KEY = "scope_capture_fallback";
     public static final String SCOPE_LINK_PROBE_KEY = "scope_link_probe";
+    public static final String LINK_TOOLS_KEY = "link_tools";
     public static final String CLOUD_LINK_HANDOFF_KEY = "cloud_link_handoff";
     private static final Object STORE_LOCK = new Object();
     // Listeners can reenter before commit returns; a failed memory restore retains this accepted view.
@@ -66,6 +67,11 @@ public final class ConfigStore {
     }
     public boolean recognitionEnabled() { return readCommitted(() -> booleanValue("recognition", true)); }
     public void setRecognitionEnabled(boolean value) { save(editor -> editor.putBoolean("recognition", value), "识别增强设置保存失败，请重试"); }
+    public boolean linkToolsEnabled() { return readCommitted(() -> booleanValue(LINK_TOOLS_KEY, true)); }
+    public void setLinkToolsEnabled(boolean value) {
+        save(editor -> editor.putBoolean(LINK_TOOLS_KEY, value), "链接工具设置保存失败，请重试");
+        context.sendBroadcast(new Intent(SOURCE_SCOPE_CHANGED).setPackage(HostPolicy.HOST_PACKAGE));
+    }
     public ResultWindowSettings getResultWindowSettings() {
         return readCommitted(() -> {
             try {

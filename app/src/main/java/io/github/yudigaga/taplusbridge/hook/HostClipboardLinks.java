@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver;
 import android.content.Intent;
 import android.content.IntentFilter;
 import androidx.core.content.ContextCompat;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -17,7 +16,6 @@ import io.github.yudigaga.taplusbridge.config.RecognitionChannels;
 import io.github.yudigaga.taplusbridge.config.ConfigStore;
 import io.github.yudigaga.taplusbridge.recognition.LinkExtractor;
 import io.github.yudigaga.taplusbridge.recognition.RecognitionReport;
-import io.github.yudigaga.taplusbridge.runtime.BridgeTransport;
 import io.github.yudigaga.taplusbridge.runtime.RuntimeSnapshot;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -32,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Owns only the current clipboard UI session, separately from the long-press recognition epoch. */
 final class HostClipboardLinks {
-    record Policy(String identity, boolean clipboard, boolean server) { }
+    record Policy(String identity, boolean clipboard, boolean server, boolean linkToolsEnabled) { }
     interface Host {
         Context context(Object view);
         Object service(Object view);
@@ -61,6 +59,7 @@ final class HostClipboardLinks {
         final long began = SystemClock.elapsedRealtime();
         Object view;
         List<?> server = List.of(), displayed;
+        boolean displayedTools;
         Session(Object service, String text, String identity, long generation) {
             this.service = service; this.text = text; this.identity = identity; this.generation = generation;
         }
@@ -102,7 +101,12 @@ final class HostClipboardLinks {
         if (currentView != null) shown(currentView);
     }
 
-    synchronized void changed() { if (session != null && !validPolicy(current())) clear(); }
+    synchronized void changed() {
+        if (session == null) return;
+        Policy current = current();
+        if (!validPolicy(current)) clear();
+        else if (session.view != null) publish(session, current);
+    }
 
     synchronized void ownTask(Object task) {
         if (session == null || task == null || !validPolicy(current())) return;
@@ -148,14 +152,17 @@ final class HostClipboardLinks {
         if (session != selected || view == null || host.finishing(view) || host.service(view) != selected.service
                 || !Objects.equals(selected.text, host.content())) return;
         List<?> originals = current.server() ? selected.server : List.of();
-        if (selected.displayed != null && selected.displayed.equals(originals)) return;
+        if (selected.displayed != null && selected.displayed.equals(originals)
+                && selected.displayedTools == current.linkToolsEnabled()) return;
         Context context = host.context(view);
         ArrayList<Object> merged = enhancer.mergeClipboard(context, originals);
-        if (!validPolicy(current()) || session != selected || !Objects.equals(selected.text, host.content())) return;
+        Policy latest = current();
+        if (!validPolicy(latest) || session != selected || !Objects.equals(selected.text, host.content())) return;
         boolean matched = !merged.isEmpty();
-        enhancer.appendTools(merged, null, true);
+        enhancer.appendTools(merged, null, true, latest.linkToolsEnabled());
         host.replace(view, merged);
         selected.displayed = new ArrayList<>(originals);
+        selected.displayedTools = latest.linkToolsEnabled();
         int count = enhancer.previewCount();
         if (context != null && selected.service instanceof Context serviceContext) {
             RecognitionReport.send(serviceContext.getApplicationContext(), "recognition_status",
@@ -267,13 +274,10 @@ final class HostClipboardLinks {
 
     private static Policy readPolicy(Context context, Predicate<Context> supported) {
         if (context == null || !supported.test(context)) return null;
-        try {
-            Bundle result = BridgeTransport.call(context, RecognitionChannels.KEY, Bundle.EMPTY);
-            if (result == null || !result.getBoolean("active") || !(result.get("identity") instanceof String identity)
-                    || !(result.get("channels") instanceof String raw)) return null;
-            RecognitionChannels channels = RecognitionChannels.parse(raw);
-            return new Policy(identity, channels.enabled(RecognitionChannels.Channel.CLIPBOARD), channels.enabled(RecognitionChannels.Channel.SERVER));
-        } catch (RuntimeException unavailable) { return null; }
+        RecognitionPolicy.State state = RecognitionPolicy.current(context);
+        if (!state.managed()) return null;
+        return new Policy(state.identity(), state.channels().enabled(RecognitionChannels.Channel.CLIPBOARD),
+                state.channels().enabled(RecognitionChannels.Channel.SERVER), state.linkToolsEnabled());
     }
 
     private static Method method(Class<?> type, String name, Class<?>... parameters) throws NoSuchMethodException {

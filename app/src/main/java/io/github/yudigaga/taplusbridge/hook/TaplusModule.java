@@ -164,7 +164,11 @@ public final class TaplusModule extends XposedModule {
                 request.putBoolean("clipboard", local.clipboard());
                 Bundle response = BridgeTransport.call(context, local.tools() ? "link_tools_prepare" : "link_choice_prepare", request);
                 @SuppressWarnings("deprecation") Intent chooser = response == null ? null : response.getParcelable("direct");
-                if (chooser == null) android.widget.Toast.makeText(context, "链接选择界面不可用，请确认模块已启用且未被冻结", android.widget.Toast.LENGTH_LONG).show();
+                if (chooser == null) {
+                    String message = response != null && "link_tools_disabled".equals(response.getString("reason"))
+                            ? "链接工具已关闭" : "链接选择界面不可用，请确认模块已启用且未被冻结";
+                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show();
+                }
                 return chooser;
             }
             return prepare(context, null, null, local.links().get(0), local.source(), true, local.clipboard());

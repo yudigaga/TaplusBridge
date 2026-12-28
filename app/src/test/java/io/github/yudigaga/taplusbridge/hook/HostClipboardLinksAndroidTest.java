@@ -30,7 +30,7 @@ public final class HostClipboardLinksAndroidTest {
     private HostClipboardLinks helper;
     private FakeHost host;
     @Before public void setup() throws Exception {
-        policy.set(new HostClipboardLinks.Policy("configuration-one", true, true));
+        policy.set(new HostClipboardLinks.Policy("configuration-one", true, true, true));
         host = new FakeHost(); host.service = service; host.content = WEB; host.current = view;
         helper = new HostClipboardLinks(new HostRecognitionEnhancer(Model.class), host, policy::get);
         PreviewProvider provider = Robolectric.buildContentProvider(PreviewProvider.class).create(BridgeContract.AUTHORITY).get();
@@ -49,15 +49,15 @@ public final class HostClipboardLinksAndroidTest {
         assertTrue(helper.links().isEmpty());
     }
     @Test public void disabledMissingAndMalformedPolicyNeverCaptureClipboardContent() {
-        policy.set(new HostClipboardLinks.Policy("configuration-one", false, true));
+        policy.set(new HostClipboardLinks.Policy("configuration-one", false, true, true));
         helper.begin(service, MAGNET); assertTrue(helper.links().isEmpty());
         policy.set(null); helper.begin(service, WEB); assertTrue(helper.links().isEmpty());
-        policy.set(new HostClipboardLinks.Policy("", true, true));
+        policy.set(new HostClipboardLinks.Policy("", true, true, true));
         helper.begin(service, WEB); assertTrue(helper.links().isEmpty());
     }
     @Test public void changedConfigurationAndAClosedViewReleaseTheCurrentClipboardLinks() {
         helper.begin(service, WEB); assertEquals(List.of(WEB), helper.links());
-        policy.set(new HostClipboardLinks.Policy("configuration-two", true, true));
+        policy.set(new HostClipboardLinks.Policy("configuration-two", true, true, true));
         helper.shown(view); assertTrue(helper.links().isEmpty());
         helper.begin(service, MAGNET); host.content = MAGNET;
         helper.shown(view); helper.destroyed(view);
@@ -77,8 +77,25 @@ public final class HostClipboardLinksAndroidTest {
         assertTrue(helper.links().isEmpty());
         assertTrue(helper.server(task, List.of(new Object())).isEmpty());
     }
+    @Test public void togglingToolsReplacesOnlyTheToolsCardInTheCurrentClipboardSession() {
+        helper.begin(service, WEB);
+        helper.shown(view);
+        assertEquals(2, host.replacements.get(0).size());
+        policy.set(new HostClipboardLinks.Policy("configuration-one", true, true, false));
+        helper.changed();
+        helper.changed();
+        assertEquals(2, host.replacements.size());
+        List<?> visible = host.replacements.get(1);
+        assertEquals(1, visible.size());
+        assertEquals(List.of(WEB), helper.links());
+        assertEquals(List.of(WEB), HostRecognitionEnhancer.batchLinks(visible.get(0)));
+        policy.set(new HostClipboardLinks.Policy("configuration-one", true, true, true));
+        helper.changed();
+        assertTrue(HostRecognitionEnhancer.linkCard(host.replacements.get(2).get(1)).tools());
+    }
+
     @Test public void localCardsWaitForTheirOwnInflatedViewAndDoNotNeedTheServerChannel() {
-        policy.set(new HostClipboardLinks.Policy("configuration-one", true, false));
+        policy.set(new HostClipboardLinks.Policy("configuration-one", true, false, true));
         helper.begin(service, WEB);
         assertTrue(host.replacements.isEmpty());
         helper.shown(view);
@@ -157,7 +174,7 @@ public final class HostClipboardLinksAndroidTest {
     }
     @Test public void disablingClipboardOrChangingConfigurationRemovesVisibleCardsAndReleasesTheirLinks() {
         helper.begin(service, WEB); helper.shown(view);
-        policy.set(new HostClipboardLinks.Policy("configuration-two", false, false));
+        policy.set(new HostClipboardLinks.Policy("configuration-two", false, false, true));
         helper.changed();
         assertTrue(helper.links().isEmpty());
         assertTrue(host.replacements.get(host.replacements.size() - 1).isEmpty());

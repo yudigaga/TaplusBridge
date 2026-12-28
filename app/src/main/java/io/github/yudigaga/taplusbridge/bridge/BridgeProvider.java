@@ -116,6 +116,8 @@ public final class BridgeProvider extends ContentProvider {
                 return ActionTargets.presentation(context, kind, extras.getString("source"));
             }
             if ("link_choice_prepare".equals(method) || "link_tools_prepare".equals(method)) {
+                if ("link_tools_prepare".equals(method) && !new ConfigStore(context).linkToolsEnabled())
+                    return declined("link_tools_disabled");
                 boolean scene = "link_tools_prepare".equals(method) && extras != null && extras.containsKey("evidence");
                 if (extras == null || !(extras.get("links") instanceof List<?> raw)
                         || (!scene && raw.isEmpty()) || raw.size() > io.github.yudigaga.taplusbridge.links.LinkChoiceRequests.MAX_LINKS
@@ -174,11 +176,16 @@ public final class BridgeProvider extends ContentProvider {
                 Bundle result = new Bundle(); result.putString("policy", new ConfigStore(context).sourceScope().encode()); return result;
             }
             if ("recognition_channels".equals(method)) {
-                RuntimeSnapshot config = RuntimeSnapshot.current(context);
                 String source = extras == null ? null : extras.getString("source");
-                Bundle result = new Bundle(); result.putString("channels", config.channelsFor(source).toJson());
-                result.putString("identity", config.identity);
-                result.putBoolean("active", config.enabled && config.recognition); return result;
+                return ConfigStore.readCommitted(() -> {
+                    RuntimeSnapshot config = RuntimeSnapshot.current(context);
+                    Bundle result = new Bundle();
+                    result.putString("channels", config.channelsFor(source).toJson());
+                    result.putString("identity", config.identity);
+                    result.putBoolean("active", config.enabled && config.recognition);
+                    result.putBoolean(ConfigStore.LINK_TOOLS_KEY, new ConfigStore(context).linkToolsEnabled());
+                    return result;
+                });
             }
             if ("probe_status".equals(method)) {
                 Bundle result = new Bundle(); result.putBoolean("saved", CaptureBroker.recordProbeStatus(context, extras)); return result;

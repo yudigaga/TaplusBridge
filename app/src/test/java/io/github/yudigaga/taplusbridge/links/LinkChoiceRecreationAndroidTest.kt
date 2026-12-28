@@ -81,6 +81,7 @@ class LinkChoiceRecreationAndroidTest {
         Robolectric.buildActivity(LinkToolsActivity::class.java, request).setup().use { controller ->
             ShadowLooper.idleMainLooper()
             assertFalse(controller.get().isFinishing)
+            assertEquals(0, controller.get().window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE)
             compose.onNodeWithTag("tools.original").assertTextContains(url)
             compose.onNodeWithTag("tools.list").performScrollToNode(hasTestTag("tools.copyClean"))
             compose.onNodeWithTag("tools.copyClean").performClick()

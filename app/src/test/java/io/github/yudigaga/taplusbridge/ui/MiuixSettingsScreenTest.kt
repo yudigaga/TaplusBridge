@@ -984,6 +984,25 @@ class MiuixSettingsScreenTest {
         compose.runOnIdle { assertTrue(ConfigStore(compose.activity).sourceScope().managed) }
     }
 
+    @Test fun linkToolsSwitchSavesImmediatelyAndReflectsExternalChanges() {
+        compose.onNodeWithTag("nav.recognition").performClick()
+        openDragGroup("recognition")
+        dragDialogNode("toggle.link_tools").assertIsOn().performClick().assertIsOff()
+        compose.runOnIdle {
+            val config = ConfigStore(compose.activity)
+            assertFalse(config.linkToolsEnabled())
+            assertTrue(config.recognitionEnabled())
+        }
+        closeDragDialog()
+        compose.onNodeWithTag("drag.back").performClick()
+        compose.activityRule.scenario.recreate()
+        compose.onNodeWithTag("nav.recognition").performClick()
+        openDragGroup("recognition")
+        dragDialogNode("toggle.link_tools").assertIsOff()
+        compose.runOnIdle { ConfigStore(compose.activity).setLinkToolsEnabled(true) }
+        dragDialogNode("toggle.link_tools").assertIsOn()
+    }
+
     @Test fun allRecognitionSourcesAreIndependentImmediateSwitchesEvenWithDragDisabled() {
         compose.onNodeWithTag("nav.recognition").performClick()
         compose.runOnIdle { assertFalse(ConfigStore(compose.activity).getDragSettings().enabled) }
